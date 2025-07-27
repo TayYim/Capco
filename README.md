@@ -2,7 +2,7 @@
 
 **CapCo** is an open-source framework that automates the closed-loop co-simulation between the **Carla simulator** and the **Apollo autonomous driving system**. It streamlines scenario-based testing and enables systematic evaluation of ADS safety across multiple versions of Apollo.
 
-> 🔧 Designed for ADS developers and researchers, CapCo simplifies the setup, execution, and analysis of co-simulation tests, with support for fuzzing strategies, scenario risk control, and batch evaluation.
+> 🔧 Designed for ADS developers and researchers, CapCo simplifies the setup, execution, and analysis of co-simulation tests, with support for fuzzing strategies and batch evaluation.
 
 ---
 
@@ -54,54 +54,19 @@
 
 ## 🚀 Getting Started
 
-### Prerequisites
-- Docker (required)
-- NVIDIA GPU + CUDA drivers
-- Ubuntu 20.04/22.04
+For detailed setup instructions, please see the [Installation Guide](./docs/INSTALLATION.md).
 
-### Quick Setup
-```bash
-# Clone the repo
-git clone https://github.com/TayYim/CapCo.git
-cd CapCo
-```
-
-Set up dependencies:
-```bash
-cd dependencies
-
-git clone https://github.com/TayYim/scenario_runner.git -b capco
-
-git clone https://github.com/TayYim/leaderboard.git -b capco
-```
-
-Install requirements:
-```bash
-pip install -r requirements.txt
-```
-
-Optional: create Python environment
-```bash
-conda create -n capco python=3.12
-conda activate capco
-```
-
-Planned Docker integration:
-```bash
-docker-compose up
-```
-> Manual setup is also supported. See `docs/install.md` for detailed instructions.
 
 ---
 
 ## 🧪 Usage Workflow
 
-1. **Select Scenario & Apollo Version**
-2. **Choose Risk Level / Search Strategy** (e.g., PSO, GA)
+1. **Select Scenario & Agent**
+2. **Choose Search Strategy** (e.g., PSO, GA)
 3. **Configure Test Loop**: Set number of runs, mutation budget
 4. **Launch Co-Simulation**: Each scenario is tested with Apollo
 5. **Record Results**: Collisions, TTC, distance, score
-6. **Generate Report**: CSV logs + charts + safety ranking
+6. **Generate Report**: CSV logs + charts
 
 ---
 
