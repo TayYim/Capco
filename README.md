@@ -6,6 +6,9 @@
 
 ---
 
+> ⚠️ **Note on Hosting**  
+> Due to the substantial hardware requirements of both Carla and Apollo—particularly the need for high-end GPUs—hosting this tool online in a persistent and interactive fashion is unfortunately not feasible for us at this time. We sincerely appreciate your understanding, and kindly invite you to refer to our demo video for a comprehensive walkthrough: [https://youtu.be/CUPHQfnTVss](https://youtu.be/CUPHQfnTVss)
+
 ## 🔍 Key Features
 
 - 🔄 **Closed-Loop Carla-Apollo Co-Simulation**  
