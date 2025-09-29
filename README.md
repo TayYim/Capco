@@ -2,6 +2,8 @@
 
 **CapCo** is an open-source framework that automates the closed-loop co-simulation between the **Carla simulator** and the **Apollo autonomous driving system**. It streamlines scenario-based testing and enables systematic evaluation of ADS safety across multiple versions of Apollo.
 
+The tool has served as the core experimental platform in our [FSE 2025 research](https://dl.acm.org/doi/10.1145/3715722) , enabling systematic evaluation of ADS safety under varying risk levels.
+
 > 🔧 Designed for ADS developers and researchers, CapCo simplifies the setup, execution, and analysis of co-simulation tests, with support for fuzzing strategies and batch evaluation.
 
 ---
