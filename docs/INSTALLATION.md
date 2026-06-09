@@ -29,6 +29,16 @@ npm --prefix src/frontend run build
 npm --prefix src/frontend run test:e2e
 ```
 
+The default Playwright suite keeps the hardware-dependent Apollo/CARLA smoke
+skipped. After the backend and frontend are running and the external Apollo
+runtime is ready, run the live Apollo webpage smoke explicitly:
+
+```bash
+CAPCO_RUN_LIVE_APOLLO_E2E=1 \
+E2E_BASE_URL="http://${CAPCO_TS_IP:-127.0.0.1}:3000" \
+npm --prefix src/frontend run test:e2e -- e2e/apollo-live-smoke.spec.ts --project=chromium
+```
+
 Run the verified BA simulation smoke:
 
 ```bash
@@ -90,11 +100,13 @@ curl -i -X OPTIONS "http://${CAPCO_TS_IP}:8089/health" \
 ```
 
 Apollo status on this branch: the short route
-`capco_route1_short_no_scenarios` is the bounded Apollo smoke target. Medium
-and default Apollo routes still need a dedicated simulator/planning lifecycle
-debug pass and should not be documented as generally working. The Apollo short
-route also requires applying `patches/leaderboard/apollo_agent_capco.patch`
-with `./scripts/apply_runtime_patches.sh` after cloning `dependencies/leaderboard`.
+`capco_route1_short_no_scenarios` is the bounded Apollo smoke target and has
+been verified through both `sim_runner.py --agent apollo` and the web
+create/start workflow. Medium and default Apollo routes still need a dedicated
+simulator/planning lifecycle debug pass and should not be documented as
+generally working. The Apollo short route also requires applying
+`patches/leaderboard/apollo_agent_capco.patch` with
+`./scripts/apply_runtime_patches.sh` after cloning `dependencies/leaderboard`.
 
 ## Prerequisites
 

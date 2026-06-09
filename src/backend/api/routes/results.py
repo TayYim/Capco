@@ -10,17 +10,18 @@ from fastapi import APIRouter, HTTPException, Depends, Query, status
 from fastapi.responses import FileResponse, StreamingResponse
 
 from services.file_service import FileService, get_file_service
+from models.api import FileInfo
 from core.security import get_current_user_optional
 
 router = APIRouter()
 
 
-@router.get("/results/files/{experiment_id}")
+@router.get("/results/files/{experiment_id}", response_model=List[FileInfo])
 async def list_experiment_files(
     experiment_id: str,
     file_service: FileService = Depends(get_file_service),
     current_user: dict = Depends(get_current_user_optional)
-) -> List[dict]:
+) -> List[FileInfo]:
     """
     List all files for an experiment.
     
@@ -242,4 +243,4 @@ async def cleanup_old_files(
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"Failed to cleanup old files: {str(e)}"
-        ) 
+        )
