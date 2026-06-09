@@ -13,6 +13,12 @@ from sim_runner import ScenarioFuzzer  # noqa: E402
 
 
 class ProgressLoggerStub:
+    def start_experiment(self, total_iterations):
+        pass
+
+    def end_experiment(self):
+        pass
+
     def start_iteration(self, iteration):
         pass
 
@@ -87,6 +93,51 @@ def test_epoch_result_is_invalid_when_leaderboard_route_failed(tmp_path):
     assert result["distance"] is None
 
 
+def test_route_only_leaderboard_success_is_valid_without_epoch_metrics(tmp_path):
+    script_dir = tmp_path / "src" / "simulation"
+    script_dir.mkdir(parents=True)
+
+    results_dir = tmp_path / "dependencies" / "leaderboard"
+    results_dir.mkdir(parents=True)
+    (results_dir / "results.json").write_text(
+        """
+{
+  "entry_status": "Finished",
+  "_checkpoint": {
+    "global_record": {"status": "Perfect", "scores_mean": {"score_route": 100.0}},
+    "records": [
+      {
+        "status": "Perfect",
+        "scores": {"score_route": 100.0},
+        "infractions": {
+          "collisions_vehicle": [],
+          "route_timeout": []
+        }
+      }
+    ]
+  }
+}
+""",
+        encoding="utf-8",
+    )
+
+    fuzzer = ScenarioFuzzer.__new__(ScenarioFuzzer)
+    fuzzer.script_dir = script_dir
+    fuzzer.project_root = tmp_path
+    fuzzer.scenario_parameters = {}
+    fuzzer._detected_parameters = {}
+    fuzzer._search_bounds = []
+    fuzzer.logger = logging.getLogger("test_route_only_leaderboard_success")
+
+    result = fuzzer.process_epoch_result(1)
+
+    assert result["leaderboard_success"] is True
+    assert result["leaderboard_status"] == "Perfect"
+    assert result["leaderboard_route_score"] == 100.0
+    assert result["collision_flag"] is False
+    assert fuzzer._is_valid_simulation_result(result, 0) is True
+
+
 def test_failed_simulation_result_is_not_selected_as_best_solution():
     fuzzer = ScenarioFuzzer.__new__(ScenarioFuzzer)
     fuzzer.current_iteration = 0
@@ -126,6 +177,72 @@ def test_failed_simulation_result_is_not_selected_as_best_solution():
     assert fuzzer.experiment_results[0]["valid_result"] is False
     assert fuzzer.experiment_results[0]["simulation_exit_code"] == 1
     assert fuzzer.experiment_results[0]["invalid_reason"] == "simulation exited with code 1"
+
+
+def test_random_search_runs_route_only_smoke_when_no_parameters(tmp_path):
+    fuzzer = ScenarioFuzzer.__new__(ScenarioFuzzer)
+    fuzzer.route_file = "capco_route1_short_no_scenarios"
+    fuzzer.route_id = "1"
+    fuzzer.project_root = PROJECT_ROOT
+    fuzzer.search_method = "random"
+    fuzzer.current_search_method = "random"
+    fuzzer.output_dir = tmp_path
+    fuzzer.num_iterations = 1
+    fuzzer.random_seed = 42
+    fuzzer.should_exit = False
+    fuzzer._detected_parameters = {}
+    fuzzer._search_bounds = []
+    fuzzer._param_names = []
+    fuzzer.current_iteration = 0
+    fuzzer.current_optimization_iteration = 0
+    fuzzer.population_size = 1
+    fuzzer.runs_since_restart = 0
+    fuzzer.restart_gap = 999
+    fuzzer.agent = "apollo"
+    fuzzer.progress_logger = ProgressLoggerStub()
+    fuzzer.scenario_parameters = {}
+    fuzzer.extract_scenario_parameters = lambda: None
+    fuzzer.clear_existing_logs = lambda: None
+    fuzzer._monitor_user_input = lambda: None
+    fuzzer._save_search_results = lambda: None
+    fuzzer.start_carla = lambda: True
+    fuzzer.cleanup_called = False
+    fuzzer.cleanup = lambda: setattr(fuzzer, "cleanup_called", True)
+    fuzzer._update_scenario_xml = lambda parameters: None
+    fuzzer.run_simulation_with_timeout = lambda run_number: 0
+    fuzzer.process_epoch_result = lambda run_number: {
+        "run_number": run_number,
+        "collision_flag": False,
+        "min_ttc": 4.2,
+        "distance": 0.0,
+        "leaderboard_success": True,
+        "leaderboard_entry_status": "Finished",
+        "leaderboard_status": "Perfect",
+        "leaderboard_route_score": 100.0,
+        "leaderboard_failure_reason": None,
+    }
+    fuzzer.experiment_results = []
+    fuzzer.reward_function = lambda result: result["min_ttc"]
+    fuzzer.reward_function_name = "ttc"
+    fuzzer.logger = logging.getLogger("test_route_only_random_search")
+    fuzzer.best_reward = float("inf")
+    fuzzer.best_solution = None
+    fuzzer.search_history_data = {
+        "parameters": [],
+        "rewards": [],
+        "collision_flags": [],
+        "min_ttcs": [],
+        "distances": [],
+        "iterations": [],
+        "methods": [],
+    }
+
+    best_params, best_reward = fuzzer.run_search()
+
+    assert best_params == []
+    assert best_reward == 4.2
+    assert fuzzer.cleanup_called is True
+    assert fuzzer.experiment_results[0]["valid_result"] is True
 
 
 def test_apollo_agent_does_not_capture_bridge_output_in_unread_pipes():

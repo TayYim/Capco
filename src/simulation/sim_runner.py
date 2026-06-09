@@ -760,6 +760,8 @@ class ScenarioFuzzer:
             self.logger.info(f"🎯 COLLISION FOUND! Reward ({self.reward_function_name}): {reward:.3f}")
         elif min_ttc is not None:
             self.logger.info(f"No collision, min TTC: {min_ttc:.3f}, reward ({self.reward_function_name}): {reward:.3f}")
+        elif result["valid_result"]:
+            self.logger.info(f"Valid result without TTC metrics, reward ({self.reward_function_name}): {reward:.3f}")
         else:
             self.logger.info(f"Invalid result, reward ({self.reward_function_name}): {reward:.3f}")
         
@@ -904,7 +906,10 @@ class ScenarioFuzzer:
             iterations = self.num_iterations
             
         if not self._search_bounds:
-            raise ValueError("No search bounds available for optimization")
+            self.logger.info(
+                "No fuzzable parameters detected; running route-only random smoke "
+                f"for {iterations} iteration(s)."
+            )
             
         self.logger.info(f"Starting random search with {iterations} iterations")
         
@@ -916,7 +921,9 @@ class ScenarioFuzzer:
                 self.logger.info("Random search terminated by user")
                 break
                 
-            # Generate random parameters within bounds
+            # Generate random parameters within bounds. For route-only smoke
+            # routes, bounds are empty and this intentionally evaluates the
+            # unchanged route once per requested iteration.
             parameters = []
             for lower, upper in self._search_bounds:
                 param_value = random.uniform(lower, upper)
@@ -1091,8 +1098,13 @@ class ScenarioFuzzer:
         Returns:
             Tuple of (best_parameters, best_reward)
         """
-        if not self._detected_parameters:
+        if not self._detected_parameters and self.search_method != "random":
             raise ValueError("No parameters detected for fuzzing. Check the route XML file.")
+        if not self._detected_parameters:
+            self.logger.info(
+                "No fuzzable parameters detected; treating route as a route-only "
+                "simulation smoke."
+            )
         
         self.logger.info(f"Starting fuzzing with method: {self.search_method}")
         self.logger.info(f"Route: {self.route_file}, Route ID: {self.route_id}")
@@ -1365,9 +1377,26 @@ class ScenarioFuzzer:
             return False
         if result.get('leaderboard_success') is False:
             return False
+        if self._is_route_only_leaderboard_success(result):
+            return True
         return any(
             result.get(key) is not None
             for key in ('collision_flag', 'min_ttc', 'distance')
+        )
+
+    def _is_route_only_leaderboard_success(self, result: Dict) -> bool:
+        """Return whether Leaderboard proved a no-scenario route-only run passed."""
+        route_only = (
+            not getattr(self, "_detected_parameters", {})
+            and not getattr(self, "_search_bounds", [])
+        )
+        if not route_only:
+            return False
+
+        entry_status = result.get('leaderboard_entry_status')
+        return (
+            result.get('leaderboard_success') is True
+            and entry_status in (None, "Finished")
         )
 
     def _invalid_result_reason(self, result: Dict, run_status: int) -> str:
@@ -1376,6 +1405,8 @@ class ScenarioFuzzer:
         if result.get('leaderboard_success') is False:
             status = result.get('leaderboard_status') or "unknown"
             return f"leaderboard route failed with status {status}"
+        if self._is_route_only_leaderboard_success(result):
+            return "valid route-only leaderboard result"
         return "missing epoch metrics"
 
     def _read_leaderboard_result(self) -> Dict[str, Any]:
@@ -1441,6 +1472,8 @@ class ScenarioFuzzer:
                 'ego_x': None, 'ego_y': None, 'ego_velocity': None, 'ego_yaw': None,
                 'npc_x': None, 'npc_y': None, 'npc_velocity': None, 'npc_yaw': None,
             })
+        elif self._is_route_only_leaderboard_success(result):
+            result['collision_flag'] = False
 
         return result
 
@@ -1782,7 +1815,8 @@ Examples:
         print(f"\n🎯 FUZZING COMPLETED!")
         print(f"Method: {args.method}")
         print(f"Best reward: {best_reward:.3f}")
-        print(f"Best parameters: {dict(zip(fuzzer._param_names, best_params)) if best_params else 'None'}")
+        best_parameters = dict(zip(fuzzer._param_names, best_params)) if best_params is not None else 'None'
+        print(f"Best parameters: {best_parameters}")
         print(f"Collision found: {'Yes' if best_reward == 0.0 else 'No'}")
         print(f"Results saved to: {fuzzer.output_dir}")
         

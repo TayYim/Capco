@@ -14,8 +14,9 @@ transcript.
 - Automated backend, frontend unit, frontend build, and Playwright E2E checks
   pass.
 - Apollo is not claimed as generally working. The bounded Apollo short-route
-  smoke requires external runtime dependencies plus the tracked Leaderboard
-  patch in `patches/leaderboard/apollo_agent_capco.patch`; medium/default
+  `sim_runner.py --agent apollo` smoke now completes on this branch when the
+  external runtime dependencies are present and the tracked Leaderboard patch
+  in `patches/leaderboard/apollo_agent_capco.patch` is applied. Medium/default
   Apollo routes still need dedicated simulator/planning lifecycle work.
 
 ## Major Changes
@@ -32,6 +33,9 @@ transcript.
   successes. Invalid results now include `valid_result`,
   `simulation_exit_code`, and `invalid_reason`, and are not eligible for best
   solution selection.
+- Added route-only random-search handling for no-scenario Apollo smoke routes.
+  A successful Leaderboard checkpoint is accepted as a valid route-only result
+  when no fuzzable parameters and no epoch metrics exist.
 - Hardened `ExperimentService` lifecycle handling: serialized start capacity,
   returned updated start/stop statuses, process-group cleanup on cancel/failure,
   and failed status when a subprocess exits nonzero or writes invalid result
@@ -69,6 +73,34 @@ Evidence from `fuzzing.log` and result files:
 - `best_solution.json`: `best_reward=1.44`, `collision_found=false`,
   `total_iterations=1`.
 
+Apollo short-route smoke:
+
+```bash
+CAPCO_APOLLO_AGENT_LOG="$PWD/output/apollo_short_smoke_20260609_201536_route_only.log" \
+  timeout 1000 env -u PYTHONPATH conda run --no-capture-output -n capco \
+  python src/simulation/sim_runner.py 1 \
+  --method random --iterations 1 \
+  --route-file capco_route1_short_no_scenarios \
+  --timeout 700 --headless --agent apollo
+```
+
+Result: exited 0. Output directory:
+`output/fuzzing_capco_route1_short_no_scenarios_1_random_20260609_201537`.
+
+Evidence from `fuzzing.log`, `experiment_results.csv`, `best_solution.json`,
+and `dependencies/leaderboard/results.json`:
+
+- `Simulation completed successfully.`
+- `Valid runs: 1`
+- `Successful runs: 1`
+- `leaderboard_entry_status=Finished`
+- `leaderboard_status=Perfect`
+- `leaderboard_route_score=100`
+- `simulation_exit_code=0`
+- `valid_result=True`
+- `best_solution.json`: `best_reward=1000.0`, `best_parameters={}`,
+  `collision_found=false`, `total_iterations=1`.
+
 Tailscale web workflow:
 
 - Tailscale IP used for verification: `100.107.200.30`.
@@ -98,6 +130,7 @@ npm --prefix src/frontend test -- --run
 npm --prefix src/frontend run build
 npm --prefix src/frontend run test:e2e
 ./scripts/apply_runtime_patches.sh
+PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 conda run --no-capture-output -n capco pytest tests/test_apollo_runtime_validation.py -q
 git diff --check
 ```
 
@@ -109,6 +142,7 @@ Final results:
 - Playwright E2E: 1 Chromium test passed.
 - Runtime patch script: pass; reported the Leaderboard patch was already
   applied in this local dependency checkout.
+- Apollo runtime validation tests: `7 passed`.
 - `git diff --check`: pass.
 - Disk check: 484G available on `/`.
 - Final listener check after simulations: backend on `0.0.0.0:8089`, frontend

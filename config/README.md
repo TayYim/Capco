@@ -36,9 +36,14 @@ python -c "from src.utils.apollo_config_loader import get_apollo_container_name,
 # Apply the tracked Leaderboard Apollo-agent patch after cloning dependencies.
 ./scripts/apply_runtime_patches.sh
 
-# Run the bounded Apollo short-route smoke
+# Run the bounded Apollo short-route smoke. This path starts CARLA and invokes
+# Leaderboard through the patched Apollo agent.
 CAPCO_APOLLO_AGENT_LOG="$PWD/output/apollo_short_smoke.log" \
-  bash src/simulation/simulate_apollo.sh 1 capco_route1_short_no_scenarios
+  timeout 1000 env -u PYTHONPATH conda run --no-capture-output -n capco \
+  python src/simulation/sim_runner.py 1 \
+  --method random --iterations 1 \
+  --route-file capco_route1_short_no_scenarios \
+  --timeout 700 --headless --agent apollo
 ```
 
 The medium/default Apollo routes are not currently certified as working on this
