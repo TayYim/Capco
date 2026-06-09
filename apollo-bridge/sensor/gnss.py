@@ -50,8 +50,9 @@ class GNSS:
         gnss_heading_msg.header.module_name = "gnss"
         gnss_heading_msg.header.frame_id = frame_id
         gnss_heading_msg.measurement_time = now_cyber_time
-        _, _, yaw = utils.transforms.carla_rotation_to_rpy(self.actor.get_transform().rotation)
-        gnss_heading_msg.heading = yaw
+        gnss_heading_msg.heading = utils.transforms.carla_rotation_to_cyber_heading(
+            self.actor.get_transform().rotation
+        )
         self.gnss_heading_writer.write(gnss_heading_msg)
 
         gnss_status_msg = InsStat()

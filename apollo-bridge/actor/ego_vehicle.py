@@ -31,6 +31,7 @@ class EgoVehicle:
         # self.right_turn_ratio = 0.85  # Right turn amplitude correction
         self.restart_control_flag = False
         self.linear_velocity = Point3D()
+        self.control_command_count = 0
 
         self.vehicle_chassis_writer = self.node.create_writer("/apollo/canbus/chassis",
                                                               Chassis,
@@ -161,11 +162,11 @@ class EgoVehicle:
         localization_estimate.pose.angular_velocity_vrf.y = enu_angular_velocity[0, 1]
         localization_estimate.pose.angular_velocity_vrf.z = enu_angular_velocity[0, 2]
 
-        localization_estimate.pose.euler_angles.x = transform.rotation.roll / 180 * math.pi
-        localization_estimate.pose.euler_angles.y = transform.rotation.pitch / 180 * math.pi
-        localization_estimate.pose.euler_angles.z = transform.rotation.yaw / 180 * math.pi
+        localization_estimate.pose.euler_angles.x = roll
+        localization_estimate.pose.euler_angles.y = pitch
+        localization_estimate.pose.euler_angles.z = yaw
 
-        localization_estimate.pose.heading = math.radians(-transform.rotation.yaw)
+        localization_estimate.pose.heading = trans.carla_rotation_to_cyber_heading(transform.rotation)
         self.vehicle_pose_writer.write(localization_estimate)
 
     def update(self):
@@ -239,6 +240,17 @@ class EgoVehicle:
         # self.node.log.info(f"vehicle_control: throttle-{vehicle_control.throttle}, brake-{vehicle_control.brake}")
         self.ego_vehicle.apply_control(vehicle_control)
         self.node.control_queue.append(vehicle_control)
+        self.control_command_count += 1
+        if self.control_command_count <= 5 or self.control_command_count % 50 == 0:
+            self.node.log.info(
+                "Apollo control applied: "
+                f"count={self.control_command_count} "
+                f"apollo=(thr={cyber_vehicle_control.throttle:.3f}, brake={cyber_vehicle_control.brake:.3f}, "
+                f"steer={cyber_vehicle_control.steering_target:.3f}) "
+                f"carla=(thr={vehicle_control.throttle:.3f}, brake={vehicle_control.brake:.3f}, "
+                f"steer={vehicle_control.steer:.3f}) "
+                f"status={status}"
+            )
 
     
     def apply_control(self, vehicle_control):

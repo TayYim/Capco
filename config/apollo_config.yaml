@@ -2,8 +2,9 @@
 # Simple configuration for Apollo container and user settings
 
 # Apollo Docker container name
-container_name: "apollo_dev_tay"
+container_name: "apollo_dev_capco_9_0"
 
-# User name for Docker exec commands
-# Set to null to auto-detect current system user
-user_name: null 
+# User name for Docker exec commands.
+# The bridge starts Apollo modules that write /apollo/data logs and Dreamview DB
+# state, so use the container user that owns those runtime paths.
+user_name: "root"

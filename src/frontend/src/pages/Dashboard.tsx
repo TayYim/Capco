@@ -1,11 +1,9 @@
-import React from 'react'
 import { Link } from 'react-router-dom'
 import { useQuery } from '@tanstack/react-query'
-import { 
-  PlayIcon, 
-  ClockIcon, 
+import {
+  PlayIcon,
+  ClockIcon,
   CogIcon,
-  ChartBarIcon,
   ExclamationTriangleIcon,
   CheckCircleIcon,
   BeakerIcon,
@@ -179,7 +177,7 @@ export function Dashboard() {
                   label="Output Directory Writable"
                   status={systemInfo.system_status.output_directory_writable}
                 />
-                
+
                 <div className="pt-4 border-t border-gray-200 dark:border-gray-700 space-y-2">
                   <div className="flex justify-between text-sm">
                     <span className="text-gray-500 dark:text-gray-400">Version</span>
@@ -243,7 +241,7 @@ export function Dashboard() {
                       )}>
                         <BeakerIcon className="h-6 w-6" />
                       </div>
-                      
+
                       <div className="flex-1 min-w-0">
                         <div className="flex items-center space-x-2">
                           <h3 className="text-sm font-medium text-gray-900 dark:text-white truncate">
@@ -264,7 +262,7 @@ export function Dashboard() {
                         </p>
                       </div>
                     </div>
-                    
+
                     <div className="flex items-center space-x-3">
                       <div className="text-right">
                         <p className="text-xs text-gray-500 dark:text-gray-400">
@@ -273,7 +271,7 @@ export function Dashboard() {
                         {experiment.collision_found !== undefined && (
                           <p className={clsx(
                             'text-xs font-medium',
-                            experiment.collision_found 
+                            experiment.collision_found
                               ? 'text-red-600 dark:text-red-400'
                               : 'text-green-600 dark:text-green-400'
                           )}>
@@ -334,4 +332,4 @@ function StatusItem({ label, status }: { label: string; status: boolean }) {
       </div>
     </div>
   )
-} 
+}

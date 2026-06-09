@@ -1,8 +1,7 @@
 #!usr/bin/env python
 
-import math
-
 from utils.global_args import GlobalArgs
+from utils import transforms as trans
 from modules.common_msgs.localization_msgs.imu_pb2 import CorrectedImu
 
 
@@ -33,8 +32,11 @@ class IMU:
         imu_msg.imu.linear_acceleration.y = -carla_imu_measurement.accelerometer.y
         imu_msg.imu.linear_acceleration.z = carla_imu_measurement.accelerometer.z
 
-        imu_msg.imu.euler_angles.x = (carla_imu_measurement.transform.rotation.roll / 180 * math.pi)
-        imu_msg.imu.euler_angles.y = (carla_imu_measurement.transform.rotation.pitch / 180 * math.pi)
-        imu_msg.imu.euler_angles.z = (carla_imu_measurement.transform.rotation.yaw / 180 * math.pi)
+        roll, pitch, _ = trans.carla_rotation_to_rpy(carla_imu_measurement.transform.rotation)
+        imu_msg.imu.euler_angles.x = roll
+        imu_msg.imu.euler_angles.y = pitch
+        imu_msg.imu.euler_angles.z = trans.carla_rotation_to_cyber_heading(
+            carla_imu_measurement.transform.rotation
+        )
 
         self.imu_writer.write(imu_msg)

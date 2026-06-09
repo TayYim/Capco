@@ -8,7 +8,6 @@ import {
   WrenchIcon,
   ExclamationTriangleIcon,
   CheckCircleIcon,
-  InformationCircleIcon,
   AdjustmentsHorizontalIcon
 } from '@heroicons/react/24/outline'
 import { motion } from 'framer-motion'
@@ -138,11 +137,11 @@ export function ConfigurationPage() {
             <div className="ml-3">
               <h3 className={clsx(
                 'text-sm font-medium',
-                configStatus.is_valid 
+                configStatus.is_valid
                   ? 'text-green-800 dark:text-green-400'
                   : 'text-red-800 dark:text-red-400'
               )}>
-                {configStatus.is_valid 
+                {configStatus.is_valid
                   ? 'Configuration is valid and ready'
                   : 'Configuration has issues'
                 }
@@ -197,7 +196,6 @@ export function ConfigurationPage() {
       {/* Tab Content */}
       {activeTab === 'system' && (
         <SystemConfigurationTab
-          systemConfig={systemConfig}
           configLoading={configLoading}
           register={registerSystem}
           errors={systemErrors}
@@ -217,7 +215,6 @@ export function ConfigurationPage() {
 }
 
 function SystemConfigurationTab({
-  systemConfig,
   configLoading,
   register,
   errors,
@@ -270,7 +267,7 @@ function SystemConfigurationTab({
             <h4 className="text-base font-medium text-gray-900 dark:text-white mb-4">
               Experiment Defaults
             </h4>
-            
+
             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
               <div>
                 <label className="block text-sm font-medium text-gray-700 dark:text-gray-300">
@@ -352,7 +349,7 @@ function SystemConfigurationTab({
             <h4 className="text-base font-medium text-gray-900 dark:text-white mb-4">
               System Settings
             </h4>
-            
+
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
               <div>
                 <label className="block text-sm font-medium text-gray-700 dark:text-gray-300">
@@ -543,4 +540,4 @@ function ParameterCard({ parameter }: { parameter: ParameterRange }) {
       )}
     </div>
   )
-} 
+}

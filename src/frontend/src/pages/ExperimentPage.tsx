@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react'
+import { useState, useEffect } from 'react'
 import { useParams, useNavigate } from 'react-router-dom'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { useForm } from 'react-hook-form'
@@ -11,7 +11,6 @@ import {
   ChartBarIcon,
   InformationCircleIcon,
   BeakerIcon,
-  DocumentIcon,
   TrashIcon,
   DocumentDuplicateIcon
 } from '@heroicons/react/24/outline'
@@ -23,7 +22,7 @@ import { AGENT_OPTIONS } from '../types/experiment'
 import { LogViewer } from '../components/common/LogViewer'
 import { RewardChart } from '../components/common/RewardChart'
 import { generateExperimentName } from '../utils/nameGenerator'
-import { getPrimaryProgress, getSecondaryProgress, formatProgressPercentage, getPollingInterval } from '../utils/progressUtils'
+import { getPrimaryProgress, getSecondaryProgress, getPollingInterval } from '../utils/progressUtils'
 import clsx from 'clsx'
 
 // Form validation schema
@@ -43,7 +42,7 @@ const experimentSchema = z.object({
   pso_w: z.number().min(0).max(2).optional(),
   pso_c1: z.number().min(0).max(4).optional(),
   pso_c2: z.number().min(0).max(4).optional(),
-  // GA parameters  
+  // GA parameters
   ga_pop_size: z.number().min(1).max(1000).optional(),
   ga_prob_mut: z.number().min(0).max(1).optional(),
 })
@@ -55,11 +54,11 @@ export function ExperimentPage() {
   const navigate = useNavigate()
   const queryClient = useQueryClient()
   const [selectedRoute, setSelectedRoute] = useState<string>('')
-  
+
   // Check if we're in edit mode (from URL params)
   const searchParams = new URLSearchParams(window.location.search)
   const isEditMode = searchParams.get('edit') === 'true'
-  
+
   const isEditing = Boolean(id)
   const isCreating = !id
   const isEditingConfig = isCreating || isEditMode
@@ -142,14 +141,14 @@ export function ExperimentPage() {
       setValue('headless', config.headless)
       setValue('random_seed', config.random_seed)
       setValue('reward_function', config.reward_function)
-      
+
       if (config.pso_pop_size) setValue('pso_pop_size', config.pso_pop_size)
       if (config.pso_w) setValue('pso_w', config.pso_w)
       if (config.pso_c1) setValue('pso_c1', config.pso_c1)
       if (config.pso_c2) setValue('pso_c2', config.pso_c2)
       if (config.ga_pop_size) setValue('ga_pop_size', config.ga_pop_size)
       if (config.ga_prob_mut) setValue('ga_prob_mut', config.ga_prob_mut)
-      
+
       setSelectedRoute(config.route_file)
     }
   }, [experiment, setValue])
@@ -226,18 +225,18 @@ export function ExperimentPage() {
       const url = window.URL.createObjectURL(blob)
       const link = document.createElement('a')
       link.href = url
-      
+
       // Generate filename with timestamp
       const timestamp = new Date().toISOString().slice(0, 19).replace(/[T:]/g, '_')
       link.download = `experiment_${experimentId}_${timestamp}.zip`
-      
+
       document.body.appendChild(link)
       link.click()
-      
+
       // Cleanup
       window.URL.revokeObjectURL(url)
       document.body.removeChild(link)
-      
+
       toast.success('Download started!')
     },
     onError: (error: any) => {
@@ -248,7 +247,7 @@ export function ExperimentPage() {
   const onSubmit = (data: ExperimentFormData) => {
     // Find the selected route to get its name
     const selectedRoute = routes?.find(route => route.route_id === data.route_id)
-    
+
     const config: ExperimentConfig = {
       name: data.name,
       route_id: data.route_id,
@@ -333,17 +332,17 @@ export function ExperimentPage() {
       <div className="flex items-center justify-between">
         <div>
           <h1 className="text-4xl font-bold text-gray-900 dark:text-white">
-            {isCreating 
-              ? 'New Experiment' 
-              : isEditMode 
-                ? `Edit: ${experiment?.name || 'Experiment'}` 
+            {isCreating
+              ? 'New Experiment'
+              : isEditMode
+                ? `Edit: ${experiment?.name || 'Experiment'}`
                 : experiment?.name || 'Experiment Details'
             }
           </h1>
           <p className="mt-2 text-lg text-gray-600 dark:text-gray-400">
-            {isCreating 
+            {isCreating
               ? 'Configure a new fuzzing experiment'
-              : isEditMode 
+              : isEditMode
                 ? 'Edit the configuration and run the experiment'
                 : 'Configure and monitor your fuzzing experiment'
             }
@@ -362,7 +361,7 @@ export function ExperimentPage() {
                 {startMutation.isPending ? 'Starting...' : 'Start'}
               </button>
             )}
-            
+
             {experiment.status === 'running' && (
               <button
                 onClick={handleStopExperiment}
@@ -384,7 +383,7 @@ export function ExperimentPage() {
                 {downloadMutation.isPending ? 'Downloading...' : 'Download'}
               </button>
             )}
-            
+
             <button
               onClick={handleDuplicateExperiment}
               disabled={duplicateMutation.isPending}
@@ -393,7 +392,7 @@ export function ExperimentPage() {
               <DocumentDuplicateIcon className="h-5 w-5 mr-2" />
               {duplicateMutation.isPending ? 'Duplicating...' : 'Duplicate'}
             </button>
-            
+
             <button
               onClick={handleDeleteExperiment}
               disabled={deleteMutation.isPending}
@@ -623,11 +622,11 @@ export function ExperimentPage() {
 
                 {/* Method-specific parameters */}
                 {searchMethod === 'pso' && (
-                  <PSOParameters register={register} errors={errors} disabled={!isEditingConfig} />
+                  <PSOParameters register={register} disabled={!isEditingConfig} />
                 )}
 
                 {searchMethod === 'ga' && (
-                  <GAParameters register={register} errors={errors} disabled={!isEditingConfig} />
+                  <GAParameters register={register} disabled={!isEditingConfig} />
                 )}
 
                 {/* Submit button (for new experiments and edit mode) */}
@@ -676,7 +675,7 @@ export function ExperimentPage() {
                   Reward Progress
                 </h3>
               </div>
-              <RewardChart 
+              <RewardChart
                 rewardHistory={experiment.progress.reward_history}
                 title=""
                 isRunning={experiment.status === 'running'}
@@ -722,8 +721,8 @@ export function ExperimentPage() {
 
       {/* Real-time Logs (for existing experiments) */}
       {isEditing && experiment && (
-        <LogViewer 
-          experimentId={experiment.id} 
+        <LogViewer
+          experimentId={experiment.id}
           isRunning={experiment.status === 'running'}
           experimentStatus={experiment.status}
         />
@@ -733,7 +732,7 @@ export function ExperimentPage() {
 }
 
 // Component for PSO parameters
-function PSOParameters({ register, errors, disabled }: any) {
+function PSOParameters({ register, disabled }: any) {
   return (
     <div className="bg-blue-50 dark:bg-blue-900/20 p-4 rounded-lg">
       <h4 className="text-sm font-medium text-gray-900 dark:text-white mb-3">
@@ -793,7 +792,7 @@ function PSOParameters({ register, errors, disabled }: any) {
 }
 
 // Component for GA parameters
-function GAParameters({ register, errors, disabled }: any) {
+function GAParameters({ register, disabled }: any) {
   return (
     <div className="bg-green-50 dark:bg-green-900/20 p-4 rounded-lg">
       <h4 className="text-sm font-medium text-gray-900 dark:text-white mb-3">
@@ -832,7 +831,7 @@ function GAParameters({ register, errors, disabled }: any) {
 function EnhancedProgressDisplay({ experiment }: { experiment: ExperimentData }) {
   const primaryProgress = getPrimaryProgress(experiment)
   const secondaryProgress = getSecondaryProgress(experiment)
-  
+
   return (
     <div className="mt-4 space-y-4">
       {/* Primary Progress Bar */}
@@ -844,7 +843,7 @@ function EnhancedProgressDisplay({ experiment }: { experiment: ExperimentData })
           </span>
         </div>
         <div className="mt-1 w-full bg-gray-200 rounded-full h-2 dark:bg-gray-700">
-          <div 
+          <div
             className="bg-indigo-600 h-2 rounded-full transition-all duration-300"
             style={{ width: `${primaryProgress.percentage}%` }}
           />
@@ -880,7 +879,7 @@ function EnhancedProgressDisplay({ experiment }: { experiment: ExperimentData })
             </div>
           </div>
         )}
-        
+
         {experiment.progress?.collision_found && (
           <div>
             <div className="text-gray-500 dark:text-gray-400">Collision Status</div>
@@ -889,7 +888,7 @@ function EnhancedProgressDisplay({ experiment }: { experiment: ExperimentData })
             </div>
           </div>
         )}
-        
+
         {experiment.progress?.elapsed_time !== null && experiment.progress?.elapsed_time !== undefined && (
           <div>
             <div className="text-gray-500 dark:text-gray-400">Elapsed Time</div>
@@ -983,4 +982,4 @@ function ExperimentStatus({ experiment }: { experiment: ExperimentData }) {
       )}
     </div>
   )
-} 
+}

@@ -15,6 +15,7 @@ from sensor.lidar import Lidar
 from sensor.camera import Camera
 from sensor.obstacle import Obstacle
 
+from utils import transforms as trans
 from utils.map_util import MapUtil
 from utils.cyber_node import CyberNode
 
@@ -25,11 +26,20 @@ from utils.logurus import init_log
 
 from cyber.proto.clock_pb2 import Clock
 from modules.common_msgs.routing_msgs import routing_pb2
+from modules.common_msgs.external_command_msgs import command_status_pb2
+from modules.common_msgs.external_command_msgs import lane_follow_command_pb2
 import yaml
 import signal
 from dreamview_carla.dreamview import Connection
 import time
 import argparse
+
+
+def _env_bool(name):
+    value = os.environ.get(name)
+    if value is None:
+        return None
+    return value.strip().lower() in {"1", "true", "yes", "on"}
 
 
 class OSGBridge(CyberNode):
@@ -69,6 +79,17 @@ class OSGBridge(CyberNode):
         self.clock_writer = self.create_writer("/clock", Clock, 10)
         self.routing_req = self.create_writer("/apollo/routing_request", routing_pb2.RoutingRequest)
         self.routing_res = self.create_writer("/apollo/routing_response", routing_pb2.RoutingResponse)
+        self._routing_response_count = 0
+        self.routing_response_reader = self.create_reader(
+            "/apollo/routing_response",
+            routing_pb2.RoutingResponse,
+            self._routing_response_updated,
+        )
+        self.lane_follow_client = self.create_client(
+            "/apollo/external_command/lane_follow",
+            lane_follow_command_pb2.LaneFollowCommand,
+            command_status_pb2.CommandStatus,
+        )
 
         self.world = carla_world
 
@@ -77,7 +98,55 @@ class OSGBridge(CyberNode):
         self.control_start_flag = False
 
         self.control_queue = [] # To store control command
+        self._publish_tick_count = 0
 
+    def _summarize_lane_waypoint(self, waypoint):
+        pose = waypoint.pose
+        return (
+            f"id={waypoint.id!r} s={waypoint.s:.3f} "
+            f"pose=({pose.x:.3f},{pose.y:.3f})"
+        )
+
+    def _summarize_routing_response(self, response):
+        waypoints = [
+            self._summarize_lane_waypoint(waypoint)
+            for waypoint in response.routing_request.waypoint[:4]
+        ]
+        segments = []
+        for road in response.road:
+            for passage in road.passage:
+                for segment in passage.segment:
+                    segments.append(
+                        f"{segment.id}:{segment.start_s:.3f}->{segment.end_s:.3f}"
+                    )
+                    if len(segments) >= 6:
+                        break
+                if len(segments) >= 6:
+                    break
+            if len(segments) >= 6:
+                break
+        if len(response.routing_request.waypoint) > len(waypoints):
+            waypoints.append("...")
+        if sum(
+            len(passage.segment)
+            for road in response.road
+            for passage in road.passage
+        ) > len(segments):
+            segments.append("...")
+        return (
+            f"measurement={response.measurement.distance:.3f} "
+            f"waypoints=[{'; '.join(waypoints)}] "
+            f"segments=[{'; '.join(segments)}]"
+        )
+
+    def _routing_response_updated(self, response):
+        self._routing_response_count += 1
+        if self._routing_response_count <= 5:
+            self.log.info(
+                "Apollo routing response: "
+                f"count={self._routing_response_count} "
+                f"{self._summarize_routing_response(response)}"
+            )
 
     def run_apollo(self):
         # Wait for Carla until the ego vehicle spawned
@@ -85,6 +154,13 @@ class OSGBridge(CyberNode):
         self.log.info("Ego found")
 
         self.world.tick()
+
+        # self._set_sensors()
+        self._set_signal_lights()
+        self.log.info("Signal set")
+
+        ego_vehicle_obj, obstacle_obj, perception_switch = self._initialize_actor_publishers()
+        self._warmup_actor_state(ego_vehicle_obj, obstacle_obj, perception_switch)
 
         # connect to dreamview
         self.dreamview_connection = Connection(self.ego_vehicle, port="8899", log=self.log)
@@ -97,14 +173,13 @@ class OSGBridge(CyberNode):
         modules = ['Prediction', 'Control', 'Planning']
         # self.dreamview_connection.set_destination_tranform(self.dest_trans)
         self.dreamview_connection.enable_apollo(self.dest_trans, modules)
-
-
-        # self._set_sensors()
-        self._set_signal_lights()
-        self.log.info("Signal set")
+        self._send_lane_follow_command(
+            ego_vehicle_obj, obstacle_obj, perception_switch
+        )
+        self.log.info("Apollo modules started and routing request sent")
 
         self.log.info("Start to update actor factor")
-        self._update_actor_factor()
+        self._update_actor_factor(ego_vehicle_obj, obstacle_obj, perception_switch)
 
     def _find_ego_vehicle(self, timeout=60):
         """
@@ -175,7 +250,7 @@ class OSGBridge(CyberNode):
                 traffic_light.set_state(carla.TrafficLightState.Off)
                 traffic_light.freeze(True)
 
-    def _update_actor_factor(self):
+    def _initialize_actor_publishers(self):
         # First find the Carla object
         gnss_actor = self._find_gnss_actor()
         imu_actor = self._find_imu_actor()
@@ -195,6 +270,102 @@ class OSGBridge(CyberNode):
 
         perception_switch = self.params.get("perception_switch")
         self.log.info(f"Perception Switch: {perception_switch}")
+        return ego_vehicle_obj, obstacle_obj, perception_switch
+
+    def _publish_actor_state(self, ego_vehicle_obj, obstacle_obj, perception_switch):
+        self.world.tick()
+
+        world_snapshot = self.world.get_snapshot()
+        self._publish_tick_count += 1
+        self.timestamp = self.get_timestamp(
+            world_snapshot.timestamp.elapsed_seconds, from_sec=True
+        )
+        self.clock_writer.write(
+            Clock(clock=int(self.timestamp["secs"]))
+        )
+
+        ego_vehicle_obj.update()
+
+        # If the perception switch is turned off, that is, only the rule control is tested, the real obstacles need to be updated to /apollo/perception/obstacles
+        if perception_switch is False:
+            obstacle_obj.update_truth_obstacle()
+        else:
+            obstacle_obj.update_null_obstacle()
+
+        if self._publish_tick_count <= 5 or self._publish_tick_count % 50 == 0:
+            transform = self.ego_vehicle.get_transform()
+            control = self.ego_vehicle.get_control()
+            speed = ego_vehicle_obj._get_vehicle_speed_abs(self.ego_vehicle)
+            distance_to_dest = transform.location.distance(self.dest_trans.location)
+            self.log.info(
+                "Bridge progress: "
+                f"tick={self._publish_tick_count} frame={world_snapshot.frame} "
+                f"ego=({transform.location.x:.3f}, {transform.location.y:.3f}, {transform.location.z:.3f}) "
+                f"yaw={transform.rotation.yaw:.3f} speed={speed:.3f} "
+                f"dest_dist={distance_to_dest:.3f} "
+                f"control=(thr={control.throttle:.3f}, brake={control.brake:.3f}, steer={control.steer:.3f}) "
+                f"perception_switch={perception_switch}"
+            )
+
+    def _warmup_actor_state(self, ego_vehicle_obj, obstacle_obj, perception_switch, ticks=20):
+        self.log.info(f"Warming Apollo ego state for {ticks} CARLA ticks before routing")
+        for index in range(ticks):
+            self._publish_actor_state(ego_vehicle_obj, obstacle_obj, perception_switch)
+            if index in (0, ticks - 1):
+                transform = self.ego_vehicle.get_transform()
+                speed = ego_vehicle_obj._get_vehicle_speed_abs(self.ego_vehicle)
+                self.log.info(
+                    f"Warmup tick {index + 1}/{ticks}: "
+                    f"ego=({transform.location.x:.3f}, {transform.location.y:.3f}, {transform.location.z:.3f}) "
+                    f"yaw={transform.rotation.yaw:.3f} speed={speed:.3f}"
+                )
+
+    def _send_lane_follow_command(
+        self, ego_vehicle_obj, obstacle_obj, perception_switch, retries=30, delay_sec=0.5
+    ):
+        command = lane_follow_command_pb2.LaneFollowCommand()
+        command.header.module_name = "rsgen_bridge"
+        command.end_pose.x = self.dest_trans.location.x
+        command.end_pose.y = -self.dest_trans.location.y
+        command.end_pose.heading = trans.carla_rotation_to_cyber_heading(
+            self.dest_trans.rotation
+        )
+
+        self.log.info(
+            "Apollo lane-follow command: "
+            f"end=({command.end_pose.x:.3f}, {command.end_pose.y:.3f}) "
+            f"heading={command.end_pose.heading:.6f}"
+        )
+        error_status = getattr(command_status_pb2, "ERROR", 3)
+        response = None
+        for attempt in range(1, retries + 1):
+            self._publish_actor_state(ego_vehicle_obj, obstacle_obj, perception_switch)
+            command.header.timestamp_sec = self.get_time()
+            command.command_id = int(time.time() * 1000)
+            response = self.lane_follow_client.send_request(command)
+            if response is not None:
+                status = getattr(response, "status", None)
+                message = getattr(response, "message", "")
+                self.log.info(
+                    "Apollo lane-follow response: "
+                    f"status={status} message={message!r}"
+                )
+                if status != error_status:
+                    return response
+                self.log.warning(
+                    "Apollo rejected lane-follow command, "
+                    f"retrying {attempt}/{retries}"
+                )
+            else:
+                self.log.warning(
+                    f"Lane-follow service not ready, retrying {attempt}/{retries}"
+                )
+            time.sleep(delay_sec)
+
+        self.log.error("Apollo lane-follow command was not accepted")
+        return response
+
+    def _update_actor_factor(self, ego_vehicle_obj, obstacle_obj, perception_switch):
 
         def on_exit(sig, frame):
             # self.stop_apollo_control(self.log)
@@ -208,35 +379,8 @@ class OSGBridge(CyberNode):
         signal.signal(signal.SIGINT, on_exit)
         signal.signal(signal.SIGTERM, on_exit)
 
-        self.world.tick()
-
         while self.ego_vehicle.is_alive:
-
-            frame = self.world.tick()
-
-            world_snapshot = self.world.get_snapshot()
-            self.timestamp = self.get_timestamp(
-                world_snapshot.timestamp.elapsed_seconds, from_sec=True
-            )
-            self.clock_writer.write(
-                Clock(clock=int(self.timestamp["secs"]))
-            )
-
-
-            # update control command
-            # if len(self.control_queue)==0:
-            #     pass
-            # else:
-            #     curr_control = self.control_queue[0]
-            #     self.control_queue.clear()
-            #     ego_vehicle_obj.apply_control(curr_control)
-
-
-            ego_vehicle_obj.update()
-
-            # If the perception switch is turned off, that is, only the rule control is tested, the real obstacles need to be updated to /apollo/perception/obstacles
-            if perception_switch is False:
-                obstacle_obj.update_truth_obstacle()
+            self._publish_actor_state(ego_vehicle_obj, obstacle_obj, perception_switch)
             
 def is_process_running(process_name):
     """
@@ -276,6 +420,10 @@ def main(args):
     with open(config_file, encoding="utf-8") as f:
         parameters = yaml.safe_load(f)
     params = parameters["carla"]
+    perception_switch = _env_bool("CAPCO_APOLLO_PERCEPTION_SWITCH")
+    if perception_switch is not None:
+        params["perception_switch"] = perception_switch
+        log.info(f"CAPCO_APOLLO_PERCEPTION_SWITCH override: {perception_switch}")
 
     log.info(
         f"Trying to connect to {params['host']}:{params['port']}"
@@ -339,4 +487,3 @@ if __name__ == "__main__":
     args = parser.parse_args()
     
     main(args)
-

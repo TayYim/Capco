@@ -12,16 +12,17 @@ Simple configuration for Apollo container name and user name.
 
 ```yaml
 # Apollo Docker container name
-container_name: "apollo_dev_tay"
+container_name: "apollo_dev_capco_9_0"
 
-# User name for Docker exec commands
-# Set to null to auto-detect current system user
-user_name: null
+# User name for Docker exec commands.
+# Apollo runtime modules write under /apollo/data and Dreamview state, so the
+# current verified local setup uses root inside the container.
+user_name: "root"
 ```
 
 ### Quick Setup
 
-1. **Default setup**: Works out of the box if your container is named `apollo_dev_tay`
+1. **Current local setup**: Works with the CapCo-owned Apollo 9 container named `apollo_dev_capco_9_0`
 2. **Different container**: Change `container_name` to your Apollo container name
 3. **Auto-detect user**: Set `user_name: null` to auto-detect current user
 4. **Specific user**: Set `user_name: "your_username"` for a specific user
@@ -32,9 +33,17 @@ user_name: null
 # Test configuration
 python -c "from src.utils.apollo_config_loader import get_apollo_container_name, get_apollo_user_name; print(f'Container: {get_apollo_container_name()}, User: {get_apollo_user_name()}')"
 
-# Run with Apollo agent
-python src/simulation/sim_runner.py 1 --agent apollo --method random --iterations 5
+# Apply the tracked Leaderboard Apollo-agent patch after cloning dependencies.
+./scripts/apply_runtime_patches.sh
+
+# Run the bounded Apollo short-route smoke
+CAPCO_APOLLO_AGENT_LOG="$PWD/output/apollo_short_smoke.log" \
+  bash src/simulation/simulate_apollo.sh 1 capco_route1_short_no_scenarios
 ```
+
+The medium/default Apollo routes are not currently certified as working on this
+branch; use the BA workflow for the main project smoke unless you are debugging
+Apollo planning or CARLA lifecycle behavior.
 
 ## Parameter Ranges Configuration
 
@@ -101,4 +110,4 @@ parameter_ranges.yaml
 
 - Check the fuzzer logs for configuration loading and parameter resolution information
 - For Apollo issues: verify Docker is running and container exists
-- For parameter issues: refer to the detailed parameter ranges guide 
+- For parameter issues: refer to the detailed parameter ranges guide

@@ -61,6 +61,14 @@ The tool has served as the core experimental platform in our [FSE 2025 research]
 
 For detailed setup instructions, please see the [Installation Guide](./docs/INSTALLATION.md).
 
+The current branch has a verified quickstart in the installation guide covering
+Python/frontend setup, tests, the BA simulation smoke, local UI startup, and
+Tailscale access through this machine's IP. Use the BA workflow as the main
+end-to-end smoke. Apollo is currently bounded to the documented short-route
+smoke; medium/default Apollo routes still need a dedicated CARLA/Apollo
+lifecycle debug pass. After cloning external dependencies, run
+`./scripts/apply_runtime_patches.sh` before attempting the Apollo smoke.
+
 
 ---
 

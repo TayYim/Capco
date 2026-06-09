@@ -52,6 +52,52 @@ from utils.parameter_range_manager import ParameterRangeManager
 from rewards import RewardRegistry
 
 
+def load_env_config(config_path: Optional[Union[str, Path]] = None) -> Dict[str, str]:
+    """Load the project env_config.json env block."""
+    if config_path is None:
+        project_root = Path(__file__).resolve().parent.parent.parent
+        config_path = project_root / "env_config.json"
+
+    config_path = Path(config_path)
+    with config_path.open("r", encoding="utf-8") as f:
+        config = json.load(f)
+
+    env = config.get("env", {})
+    if not isinstance(env, dict):
+        raise ValueError(f"Invalid env block in {config_path}")
+
+    path_keys = {"CARLA_ROOT", "SCENARIO_RUNNER_ROOT", "LEADERBOARD_ROOT", "PROJECT_ROOT"}
+    config_root = config_path.parent
+    resolved_env = {}
+    for key, value in env.items():
+        key = str(key)
+        value = str(value)
+        if key in path_keys:
+            path = Path(value).expanduser()
+            if not path.is_absolute():
+                path = config_root / path
+            value = str(path.resolve())
+        resolved_env[key] = value
+
+    return resolved_env
+
+
+def resolve_carla_path(project_root: Optional[Union[str, Path]] = None) -> Path:
+    """Resolve CARLA root from runtime env, env_config.json, then local default."""
+    env_override = os.environ.get("FUZZING_CARLA_PATH") or os.environ.get("CARLA_ROOT")
+    if env_override:
+        return Path(env_override).expanduser()
+
+    root = Path(project_root) if project_root is not None else Path(__file__).resolve().parent.parent.parent
+    env_config = root / "env_config.json"
+    if env_config.exists():
+        configured = load_env_config(env_config).get("CARLA_ROOT")
+        if configured:
+            return Path(configured).expanduser()
+
+    return root / "dependencies" / "CARLA_0.9.15"
+
+
 class ProgressLogger:
     """
     Dedicated logger for progress tracking with [Progress] prefix.
@@ -294,9 +340,9 @@ class ScenarioFuzzer:
         self._apollo_config = None
         
         # Paths
-        self.carla_path = Path("/home/tay/Applications/CARLA_LB")  # TODO: get it from config file
         self.script_dir = Path(__file__).parent.absolute()
         self.project_root = self.script_dir.parent.parent
+        self.carla_path = resolve_carla_path(self.project_root)
         
         # State variables
         self.should_exit = False
@@ -364,6 +410,7 @@ class ScenarioFuzzer:
         
         # Log reward function after logger is set up
         self.logger.info(f"Using reward function: {reward_function}")
+        self.logger.info(f"Using CARLA root: {self.carla_path}")
         
         # Initialize parameter range manager
         self.parameter_range_manager = ParameterRangeManager(logger=self.logger)
@@ -680,14 +727,21 @@ class ScenarioFuzzer:
         
         # Run simulation
         run_status = self.run_simulation_with_timeout(self.current_iteration)
-        
+
         # Process results
         result = self.process_epoch_result(self.current_iteration)
+        result["simulation_exit_code"] = run_status
+        result["valid_result"] = self._is_valid_simulation_result(result, run_status)
+        if not result["valid_result"]:
+            result["invalid_reason"] = self._invalid_result_reason(result, run_status)
+            self.logger.warning(f"Invalid simulation result: {result['invalid_reason']}")
+        else:
+            result["invalid_reason"] = None
         self.experiment_results.append(result)
-        
+
         # Calculate reward using selected reward function (lower is better)
-        reward = self.reward_function(result)
-        
+        reward = self.reward_function(result) if result["valid_result"] else float("inf")
+
         # Log progress reward
         self.progress_logger.log_reward(reward)
         
@@ -709,8 +763,8 @@ class ScenarioFuzzer:
         else:
             self.logger.info(f"Invalid result, reward ({self.reward_function_name}): {reward:.3f}")
         
-        # Update best solution
-        if reward < self.best_reward:
+        # Update best solution only with valid simulation results.
+        if result["valid_result"] and reward < self.best_reward:
             self.best_reward = reward
             self.best_solution = parameters.copy()
             self.logger.info(f"🌟 NEW BEST SOLUTION! Reward: {reward:.3f}, Parameters: {param_dict}")
@@ -813,11 +867,11 @@ class ScenarioFuzzer:
                 best_solution_list = self.best_solution.tolist() if hasattr(self.best_solution, 'tolist') else list(self.best_solution)
             
             best_solution_data = {
-                'best_reward': float(self.best_reward) if not np.isnan(self.best_reward) else None,
+                'best_reward': float(self.best_reward) if np.isfinite(self.best_reward) else None,
                 'best_parameters': dict(zip(self._param_names, best_solution_list)) if best_solution_list is not None else None,
                 'search_method': self.current_search_method,
                 'total_iterations': self.current_iteration,
-                'collision_found': float(self.best_reward) == 0.0 if not np.isnan(self.best_reward) else False,
+                'collision_found': float(self.best_reward) == 0.0 if np.isfinite(self.best_reward) else False,
                 'search_bounds': dict(zip(self._param_names, self._search_bounds)) if self._search_bounds else {},
                 'timestamp': datetime.now().isoformat()
             }
@@ -1090,7 +1144,7 @@ class ScenarioFuzzer:
             # Kill any processes using CARLA ports
             for port in [2000, 2001, 2002, 8000, 8001, 8002]:
                 cmd = ["fuser", "-k", f"{port}/tcp"]
-                subprocess.run(cmd, capture_output=True, check=False, stderr=subprocess.DEVNULL)
+                subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
         except Exception as e:
             self.logger.debug(f"Error killing port processes: {e}")
                 
@@ -1284,22 +1338,120 @@ class ScenarioFuzzer:
             
             return 1
 
-    def process_epoch_result(self, run_num: int) -> Dict:
-        """Process epoch_result.json and extract key experiment data."""
-        epoch_file = self.script_dir / "epoch_result.json"
-        
-        if not epoch_file.exists():
-            self.logger.warning(f"No epoch_result.json found for run {run_num}")
-            result = {
-                'run_number': run_num,
+    def _empty_epoch_result(self, run_num: int) -> Dict:
+        """Return an invalid result shape with consistent keys."""
+        result = {
+            'run_number': run_num,
+            'collision_flag': None,
+            'min_ttc': None,
+            'distance': None,
+            'ego_x': None, 'ego_y': None, 'ego_velocity': None, 'ego_yaw': None,
+            'npc_x': None, 'npc_y': None, 'npc_velocity': None, 'npc_yaw': None,
+            'leaderboard_success': None,
+            'leaderboard_entry_status': None,
+            'leaderboard_status': None,
+            'leaderboard_route_score': None,
+            'leaderboard_failure_reason': None,
+            'simulation_exit_code': None,
+            'valid_result': False,
+            'invalid_reason': None,
+        }
+        result.update(self.scenario_parameters)
+        return result
+
+    def _is_valid_simulation_result(self, result: Dict, run_status: int) -> bool:
+        """Return whether a run produced usable simulator metrics."""
+        if run_status != 0:
+            return False
+        if result.get('leaderboard_success') is False:
+            return False
+        return any(
+            result.get(key) is not None
+            for key in ('collision_flag', 'min_ttc', 'distance')
+        )
+
+    def _invalid_result_reason(self, result: Dict, run_status: int) -> str:
+        if run_status != 0:
+            return f"simulation exited with code {run_status}"
+        if result.get('leaderboard_success') is False:
+            status = result.get('leaderboard_status') or "unknown"
+            return f"leaderboard route failed with status {status}"
+        return "missing epoch metrics"
+
+    def _read_leaderboard_result(self) -> Dict[str, Any]:
+        """Read the leaderboard checkpoint and summarize route validity."""
+        results_file = self.project_root / "dependencies" / "leaderboard" / "results.json"
+        if not results_file.exists():
+            return {}
+
+        try:
+            with open(results_file, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except (json.JSONDecodeError, OSError) as e:
+            self.logger.warning(f"Unable to read leaderboard results from {results_file}: {e}")
+            return {
+                'leaderboard_success': False,
+                'leaderboard_entry_status': None,
+                'leaderboard_status': 'Invalid leaderboard results',
+                'leaderboard_route_score': None,
+                'leaderboard_failure_reason': str(e),
+            }
+
+        checkpoint = data.get("_checkpoint", {})
+        records = checkpoint.get("records") or []
+        record = records[-1] if records else {}
+        global_record = checkpoint.get("global_record") or {}
+        scores = record.get("scores") or {}
+        global_scores = global_record.get("scores_mean") or {}
+        infractions = record.get("infractions") or {}
+
+        status = record.get("status") or global_record.get("status")
+        route_score = scores.get("score_route", global_scores.get("score_route"))
+        failure_reasons = []
+        for entries in infractions.values():
+            if isinstance(entries, list):
+                failure_reasons.extend(str(entry) for entry in entries)
+
+        valid_statuses = {"Completed", "Perfect"}
+        leaderboard_success = status in valid_statuses if status else None
+
+        return {
+            'leaderboard_success': leaderboard_success,
+            'leaderboard_entry_status': data.get("entry_status"),
+            'leaderboard_status': status,
+            'leaderboard_route_score': route_score,
+            'leaderboard_failure_reason': "; ".join(failure_reasons) if failure_reasons else None,
+        }
+
+    def _apply_leaderboard_validity(self, result: Dict, leaderboard_result: Dict[str, Any]) -> Dict:
+        """Mark simulation metrics invalid when the leaderboard route failed."""
+        if not leaderboard_result:
+            return result
+
+        result.update(leaderboard_result)
+        if leaderboard_result.get('leaderboard_success') is False:
+            self.logger.warning(
+                "Leaderboard route failed; marking epoch metrics invalid. "
+                f"Status: {leaderboard_result.get('leaderboard_status')}"
+            )
+            result.update({
                 'collision_flag': None,
                 'min_ttc': None,
                 'distance': None,
                 'ego_x': None, 'ego_y': None, 'ego_velocity': None, 'ego_yaw': None,
-                'npc_x': None, 'npc_y': None, 'npc_velocity': None, 'npc_yaw': None
-            }
-            result.update(self.scenario_parameters)
-            return result
+                'npc_x': None, 'npc_y': None, 'npc_velocity': None, 'npc_yaw': None,
+            })
+
+        return result
+
+    def process_epoch_result(self, run_num: int) -> Dict:
+        """Process epoch_result.json and extract key experiment data."""
+        epoch_file = self.script_dir / "epoch_result.json"
+        leaderboard_result = self._read_leaderboard_result()
+        
+        if not epoch_file.exists():
+            self.logger.warning(f"No epoch_result.json found for run {run_num}")
+            return self._apply_leaderboard_validity(self._empty_epoch_result(run_num), leaderboard_result)
         
         try:
             with open(epoch_file, 'r') as f:
@@ -1312,15 +1464,24 @@ class ScenarioFuzzer:
                 'min_ttc': data.get('min_ttc', None),
                 'distance': data.get('distance', None),
                 'ego_x': None, 'ego_y': None, 'ego_velocity': None, 'ego_yaw': None,
-                'npc_x': None, 'npc_y': None, 'npc_velocity': None, 'npc_yaw': None
+                'npc_x': None, 'npc_y': None, 'npc_velocity': None, 'npc_yaw': None,
+                'leaderboard_success': None,
+                'leaderboard_entry_status': None,
+                'leaderboard_status': None,
+                'leaderboard_route_score': None,
+                'leaderboard_failure_reason': None,
+                'simulation_exit_code': None,
+                'valid_result': False,
+                'invalid_reason': None,
             }
             
             # Add scenario parameters to the result
             result.update(self.scenario_parameters)
+            result = self._apply_leaderboard_validity(result, leaderboard_result)
             
             # Extract collision status if available
             collision_status = data.get('collision_status', {})
-            if collision_status:
+            if collision_status and result.get('leaderboard_success') is not False:
                 ego_data = collision_status.get('EGO', [])
                 npc_data = collision_status.get('NPC', [])
                 
@@ -1363,28 +1524,10 @@ class ScenarioFuzzer:
             
         except json.JSONDecodeError as e:
             self.logger.error(f"Error parsing epoch_result.json for run {run_num}: {e}")
-            result = {
-                'run_number': run_num,
-                'collision_flag': None,
-                'min_ttc': None,
-                'distance': None,
-                'ego_x': None, 'ego_y': None, 'ego_velocity': None, 'ego_yaw': None,
-                'npc_x': None, 'npc_y': None, 'npc_velocity': None, 'npc_yaw': None
-            }
-            result.update(self.scenario_parameters)
-            return result
+            return self._apply_leaderboard_validity(self._empty_epoch_result(run_num), leaderboard_result)
         except Exception as e:
             self.logger.error(f"Unexpected error processing epoch_result.json for run {run_num}: {e}")
-            result = {
-                'run_number': run_num,
-                'collision_flag': None,
-                'min_ttc': None,
-                'distance': None,
-                'ego_x': None, 'ego_y': None, 'ego_velocity': None, 'ego_yaw': None,
-                'npc_x': None, 'npc_y': None, 'npc_velocity': None, 'npc_yaw': None
-            }
-            result.update(self.scenario_parameters)
-            return result
+            return self._apply_leaderboard_validity(self._empty_epoch_result(run_num), leaderboard_result)
 
     def save_results_to_csv(self):
         """Save all experiment results to a CSV file including scenario parameters."""
@@ -1400,7 +1543,11 @@ class ScenarioFuzzer:
                 base_fieldnames = [
                     'run_number', 'collision_flag', 'min_ttc', 'distance',
                     'ego_x', 'ego_y', 'ego_velocity', 'ego_yaw',
-                    'npc_x', 'npc_y', 'npc_velocity', 'npc_yaw'
+                    'npc_x', 'npc_y', 'npc_velocity', 'npc_yaw',
+                    'leaderboard_success', 'leaderboard_entry_status',
+                    'leaderboard_status', 'leaderboard_route_score',
+                    'leaderboard_failure_reason', 'simulation_exit_code',
+                    'valid_result', 'invalid_reason'
                 ]
                 
                 # Add scenario parameter columns dynamically
@@ -1424,8 +1571,14 @@ class ScenarioFuzzer:
             
             # Print summary statistics including scenario info
             total_runs = len(self.experiment_results)
+            valid_runs = sum(1 for r in self.experiment_results if r.get('valid_result') is True)
             collisions = sum(1 for r in self.experiment_results if r['collision_flag'] is True)
-            collision_rate = (collisions / total_runs * 100) if total_runs > 0 else 0
+            collision_rate = (collisions / valid_runs * 100) if valid_runs > 0 else 0
+            successful_runs = sum(
+                1
+                for r in self.experiment_results
+                if r.get('valid_result') is True and r.get('collision_flag') is not True
+            )
             
             self.logger.info("=" * 60)
             self.logger.info("EXPERIMENT SUMMARY:")
@@ -1434,9 +1587,10 @@ class ScenarioFuzzer:
                 self.logger.info(f"Scenario: {self.scenario_parameters.get('scenario_name', 'Unknown')}")
                 self.logger.info(f"Scenario Type: {self.scenario_parameters.get('scenario_type', 'Unknown')}")
             self.logger.info(f"Total runs: {total_runs}")
+            self.logger.info(f"Valid runs: {valid_runs}")
             self.logger.info(f"Collisions: {collisions}")
             self.logger.info(f"Collision rate: {collision_rate:.1f}%")
-            self.logger.info(f"Successful runs: {total_runs - collisions}")
+            self.logger.info(f"Successful runs: {successful_runs}")
             self.logger.info("=" * 60)
             
         except Exception as e:
@@ -1454,6 +1608,15 @@ class ScenarioFuzzer:
                 self.logger.debug("Removed previous epoch_result.json")
             except Exception as e:
                 self.logger.debug(f"Could not remove epoch_result.json: {e}")
+
+        # Clear leaderboard checkpoint from previous runs to avoid stale route status.
+        leaderboard_file = self.project_root / "dependencies" / "leaderboard" / "results.json"
+        if leaderboard_file.exists():
+            try:
+                leaderboard_file.unlink()
+                self.logger.debug("Removed previous leaderboard results.json")
+            except Exception as e:
+                self.logger.debug(f"Could not remove leaderboard results.json: {e}")
         
         # Clear other output files if needed
         patterns = ["SPEC_*", "*.npy", "*.csv", "*.npz"]

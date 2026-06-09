@@ -210,6 +210,8 @@ __marimo__/
 output/
 output_*/
 logs/
+.runtime/
+experiments.db
 *.npy
 *.pkl
 tmp1/
@@ -217,6 +219,12 @@ tmp2/
 *.pdf
 *.csv
 epoch_result.json
+
+# Local external simulator/runtime checkouts
+dependencies/
+
+# Local agent workspace notes
+/AGENTS.md
 
 # Frontend dependencies and build artifacts
 node_modules/
@@ -227,6 +235,10 @@ src/frontend/node_modules/
 # Frontend testing
 coverage/
 .nyc_output/
+playwright-report/
+test-results/
+src/frontend/playwright-report/
+src/frontend/test-results/
 
 # Frontend production build
 dist/

@@ -1,8 +1,9 @@
-import React, { useState, useEffect, useRef } from 'react'
+import { useState, useEffect, useRef } from 'react'
 import { motion } from 'framer-motion'
 import clsx from 'clsx'
-import { 
-  ChevronDownIcon, 
+import { getApiBaseUrl, getWebSocketBaseUrl } from '../../services/endpoints'
+import {
+  ChevronDownIcon,
   ChevronUpIcon,
   DocumentTextIcon,
   ExclamationTriangleIcon,
@@ -39,7 +40,7 @@ export function LogViewer({ experimentId, isRunning, experimentStatus }: LogView
     // Connect to WebSocket for real-time logs
     const connectWebSocket = () => {
       try {
-        const wsUrl = `ws://localhost:8089/ws/console/${experimentId}`
+        const wsUrl = `${getWebSocketBaseUrl(import.meta.env.VITE_API_BASE_URL)}/ws/console/${experimentId}`
         const ws = new WebSocket(wsUrl)
         websocketRef.current = ws
 
@@ -51,14 +52,14 @@ export function LogViewer({ experimentId, isRunning, experimentStatus }: LogView
         ws.onmessage = (event) => {
           try {
             const data = JSON.parse(event.data)
-            
+
             if (data.type === 'log') {
               const newLog: LogEntry = {
                 message: data.message,
                 level: data.level || 'INFO',
                 timestamp: new Date().toISOString()
               }
-              
+
               setLogs(prev => [...prev, newLog])
             }
           } catch (error) {
@@ -119,7 +120,7 @@ export function LogViewer({ experimentId, isRunning, experimentStatus }: LogView
   useEffect(() => {
     const fetchInitialLogs = async () => {
       try {
-        const response = await fetch(`http://localhost:8089/api/experiments/${experimentId}/logs?lines=100`)
+        const response = await fetch(`${getApiBaseUrl(import.meta.env.VITE_API_BASE_URL)}/api/experiments/${experimentId}/logs?lines=100`)
         if (response.ok) {
           const data = await response.json()
           if (data.logs && Array.isArray(data.logs)) {
@@ -204,7 +205,7 @@ export function LogViewer({ experimentId, isRunning, experimentStatus }: LogView
             <h3 className="text-lg font-medium text-gray-900 dark:text-white">
               Experiment Logs
             </h3>
-            
+
             {/* Connection status - only show for running experiments */}
             {isRunning && (
               <div className="flex items-center space-x-1">
@@ -225,7 +226,7 @@ export function LogViewer({ experimentId, isRunning, experimentStatus }: LogView
                 {logs.length} lines
               </span>
             )}
-            
+
             <button
               onClick={() => setIsExpanded(!isExpanded)}
               className="p-1 rounded hover:bg-gray-100 dark:hover:bg-gray-700"
@@ -282,7 +283,7 @@ export function LogViewer({ experimentId, isRunning, experimentStatus }: LogView
                     <div className="flex-shrink-0 mt-0.5">
                       {getLogLevelIcon(log.level)}
                     </div>
-                    
+
                     <div className="flex-1 min-w-0">
                       <div className="flex items-center space-x-2">
                         {log.timestamp && (
@@ -297,7 +298,7 @@ export function LogViewer({ experimentId, isRunning, experimentStatus }: LogView
                           {log.level.toUpperCase()}
                         </span>
                       </div>
-                      
+
                       <div className="text-gray-800 dark:text-gray-200 break-words">
                         {log.message}
                       </div>
@@ -328,4 +329,4 @@ export function LogViewer({ experimentId, isRunning, experimentStatus }: LogView
       )}
     </motion.div>
   )
-} 
+}

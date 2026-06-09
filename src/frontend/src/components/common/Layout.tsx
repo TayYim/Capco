@@ -1,14 +1,12 @@
-import React, { useState } from 'react'
+import { useState } from 'react'
+import type { ReactNode } from 'react'
 import { Link, useLocation } from 'react-router-dom'
-import { 
-  HomeIcon, 
-  BeakerIcon, 
-  ClockIcon, 
+import {
+  HomeIcon,
+  BeakerIcon,
+  ClockIcon,
   CogIcon,
   ChartBarIcon,
-  DocumentIcon,
-  BellIcon,
-  UserIcon,
   Bars3Icon,
   XMarkIcon
 } from '@heroicons/react/24/outline'
@@ -18,7 +16,7 @@ import { apiClient } from '../../services/api'
 import clsx from 'clsx'
 
 interface LayoutProps {
-  children: React.ReactNode
+  children: ReactNode
 }
 
 const navigation = [
@@ -101,21 +99,21 @@ export function Layout({ children }: LayoutProps) {
           >
             <Bars3Icon className="h-6 w-6" />
           </button>
-          
+
           <div className="flex-1 px-4 flex justify-between items-center">
             <div className="flex-1 flex">
               <h1 className="text-2xl font-semibold text-gray-900 dark:text-white">
                 CARLA Scenario Fuzzing
               </h1>
             </div>
-            
+
             <div className="ml-4 flex items-center md:ml-6 space-x-4">
               {/* System Status */}
               <div className="flex items-center space-x-2">
                 <div className={clsx(
                   'w-2 h-2 rounded-full',
-                  healthData?.status === 'healthy' 
-                    ? 'bg-green-400' 
+                  healthData?.status === 'healthy'
+                    ? 'bg-green-400'
                     : 'bg-red-400'
                 )} />
                 <span className="text-sm text-gray-500 dark:text-gray-400">
@@ -154,13 +152,13 @@ export function Layout({ children }: LayoutProps) {
             CapCo
           </span>
         </div>
-        
+
         <div className="mt-5 flex-grow flex flex-col">
           <nav className="flex-1 px-2 space-y-1">
             {navigation.map((item) => {
-              const isActive = location.pathname === item.href || 
+              const isActive = location.pathname === item.href ||
                 (item.href !== '/' && location.pathname.startsWith(item.href))
-              
+
               return (
                 <Link
                   key={item.name}
@@ -202,4 +200,4 @@ export function Layout({ children }: LayoutProps) {
       </div>
     )
   }
-} 
+}

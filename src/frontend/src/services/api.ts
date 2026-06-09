@@ -1,8 +1,8 @@
 import axios, { AxiosInstance, AxiosError } from 'axios'
 import toast from 'react-hot-toast'
-import type { 
-  ExperimentData, 
-  ExperimentConfig, 
+import type {
+  ExperimentData,
+  ExperimentConfig,
   ExperimentResult,
   ExperimentListItem,
   RouteInfo,
@@ -13,11 +13,12 @@ import type {
   ParameterRange,
   SystemInfo,
   FileInfo,
-  ExperimentAnalysis 
+  ExperimentAnalysis
 } from '@/types'
+import { getApiBaseUrl } from './endpoints'
 
 // Environment configuration
-const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || 'http://localhost:8089'
+const API_BASE_URL = getApiBaseUrl(import.meta.env.VITE_API_BASE_URL)
 
 class ApiClient {
   private client: AxiosInstance
@@ -249,4 +250,4 @@ class ApiClient {
 export const apiClient = new ApiClient()
 
 // Export for use in React Query
-export default apiClient 
+export default apiClient
