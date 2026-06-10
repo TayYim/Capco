@@ -67,7 +67,8 @@ Tailscale access through this machine's IP. Use the BA workflow as the main
 end-to-end smoke. Apollo is currently bounded to the documented short-route
 smoke; medium/default Apollo routes still need a dedicated CARLA/Apollo
 lifecycle debug pass. After cloning external dependencies, run
-`./scripts/apply_runtime_patches.sh` before attempting the Apollo smoke.
+`./scripts/apply_runtime_patches.sh` before attempting BA or Apollo simulation
+smokes, or before relying on generated simulation video artifacts in the web UI.
 
 
 ---

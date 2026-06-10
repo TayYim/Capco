@@ -18,12 +18,27 @@ import shutil
 import mimetypes
 import pandas as pd
 import numpy as np
+import re
 
-from models.api import FileInfo, FilePreview, ExperimentAnalysis
+from models.api import FileInfo, FilePreview, ExperimentAnalysis, VideoArtifactInfo
 from core.config import get_settings
 
 settings = get_settings()
 logger = logging.getLogger(__name__)
+
+PLAYABLE_VIDEO_EXTENSIONS = {
+    ".mp4": "video/mp4",
+    ".webm": "video/webm",
+}
+PREFERRED_VIDEO_FILENAMES = (
+    "simulation.mp4",
+    "experiment.mp4",
+    "clip.mp4",
+    "simulation.webm",
+    "experiment.webm",
+    "clip.webm",
+)
+SAFE_VIDEO_ARTIFACT_ID = re.compile(r"^[A-Za-z0-9_-]+$")
 
 
 class FileService:
@@ -115,6 +130,292 @@ class FileService:
             
         except Exception as e:
             logger.error(f"Error getting file path for {experiment_id}/{filename}: {e}")
+            return None
+
+    async def get_experiment_video(self, experiment_id: str) -> VideoArtifactInfo:
+        """Get browser-playable simulation video metadata for an experiment."""
+        return self.get_experiment_video_sync(experiment_id)
+
+    async def get_experiment_video_file(self, experiment_id: str) -> Optional[Path]:
+        """Get the strict path to the experiment video file if available."""
+        video = self.get_experiment_video_sync(experiment_id)
+        if not video.available or not video.artifact_id:
+            return None
+
+        return self.get_experiment_video_artifact_file_sync(experiment_id, video.artifact_id)
+
+    async def list_experiment_video_artifacts(self, experiment_id: str) -> List[VideoArtifactInfo]:
+        """List all browser-playable video artifacts for an experiment."""
+        return self.get_experiment_video_artifacts_sync(experiment_id)
+
+    async def get_experiment_video_artifact_file(self, experiment_id: str, artifact_id: str) -> Optional[Path]:
+        """Get the strict path for a selected video artifact."""
+        return self.get_experiment_video_artifact_file_sync(experiment_id, artifact_id)
+
+    def get_experiment_video_sync(self, experiment_id: str) -> VideoArtifactInfo:
+        """
+        Strictly discover a browser-playable video in the recorded output directory.
+
+        This intentionally avoids the generic latest fuzzing_* fallback, since a
+        video from the wrong experiment would be worse than no video.
+        """
+        try:
+            experiment_dir = self._get_recorded_experiment_directory(experiment_id)
+            if not experiment_dir:
+                return self._unavailable_video_info(
+                    experiment_id,
+                    "No recorded output directory is available for this experiment."
+                )
+
+            artifact_paths = self._discover_video_artifact_paths(experiment_dir)
+            video_path = artifact_paths[0][1] if artifact_paths else None
+            if not video_path:
+                return self._unavailable_video_info(
+                    experiment_id,
+                    "No browser-playable simulation video artifact is available for this experiment."
+                )
+
+            artifact_id, _, iteration, run_number = artifact_paths[0]
+            return self._video_artifact_info(
+                experiment_id,
+                artifact_id,
+                video_path,
+                iteration=iteration,
+                run_number=run_number,
+                legacy_stream=True,
+            )
+        except Exception as e:
+            logger.error(f"Error looking up video for experiment {experiment_id}: {e}")
+            return VideoArtifactInfo(
+                available=False,
+                status="error",
+                message=f"Failed to inspect simulation video artifact: {e}",
+            )
+
+    def _missing_video_info(self, message: str) -> VideoArtifactInfo:
+        return VideoArtifactInfo(
+            available=False,
+            status="missing",
+            artifact_id=None,
+            label=None,
+            iteration=None,
+            run_number=None,
+            filename=None,
+            size=None,
+            modified=None,
+            mime_type=None,
+            stream_url=None,
+            message=message,
+        )
+
+    def _unavailable_video_info(self, experiment_id: str, missing_message: str) -> VideoArtifactInfo:
+        if self._get_experiment_status(experiment_id) == "running":
+            return VideoArtifactInfo(
+                available=False,
+                status="running",
+                artifact_id=None,
+                label=None,
+                iteration=None,
+                run_number=None,
+                filename=None,
+                size=None,
+                modified=None,
+                mime_type=None,
+                stream_url=None,
+                message="Simulation video will appear when a compressed artifact is available.",
+            )
+
+        return self._missing_video_info(missing_message)
+
+    def _get_experiment_status(self, experiment_id: str) -> Optional[str]:
+        try:
+            from services import experiment_service as experiment_service_module
+            experiment_service = experiment_service_module.get_experiment_service()
+            status_entry = getattr(experiment_service, "experiment_status", {}).get(experiment_id)
+            if not status_entry:
+                return None
+
+            status = (
+                status_entry.get("status")
+                if isinstance(status_entry, dict)
+                else getattr(status_entry, "status", None)
+            )
+            if hasattr(status, "value"):
+                status = status.value
+            return str(status) if status else None
+        except Exception as e:
+            logger.debug(f"Could not resolve experiment status for video: {e}")
+            return None
+
+    def _find_video_artifact(self, experiment_dir: Path) -> Optional[Path]:
+        if not experiment_dir.exists() or not experiment_dir.is_dir():
+            return None
+
+        artifact_paths = self._discover_video_artifact_paths(experiment_dir)
+        return artifact_paths[0][1] if artifact_paths else None
+
+    def get_experiment_video_artifacts_sync(self, experiment_id: str) -> List[VideoArtifactInfo]:
+        """Strictly list playable videos from the recorded output directory."""
+        experiment_dir = self._get_recorded_experiment_directory(experiment_id)
+        if not experiment_dir:
+            return []
+
+        return [
+            self._video_artifact_info(
+                experiment_id,
+                artifact_id,
+                video_path,
+                iteration=iteration,
+                run_number=run_number,
+            )
+            for artifact_id, video_path, iteration, run_number in self._discover_video_artifact_paths(experiment_dir)
+        ]
+
+    def get_experiment_video_artifact_file_sync(self, experiment_id: str, artifact_id: str) -> Optional[Path]:
+        """Resolve an opaque artifact ID to a video file under the recorded directory."""
+        if not SAFE_VIDEO_ARTIFACT_ID.fullmatch(artifact_id or ""):
+            logger.warning(f"Unsafe video artifact id: {artifact_id}")
+            return None
+
+        experiment_dir = self._get_recorded_experiment_directory(experiment_id)
+        if not experiment_dir:
+            return None
+
+        experiment_root = experiment_dir.resolve()
+        for candidate_id, video_path, _iteration, _run_number in self._discover_video_artifact_paths(experiment_dir):
+            if candidate_id != artifact_id:
+                continue
+            try:
+                resolved = video_path.resolve()
+                resolved.relative_to(experiment_root)
+            except ValueError:
+                logger.warning(f"Video artifact escapes experiment directory: {video_path}")
+                return None
+            return video_path if video_path.exists() else None
+        return None
+
+    def _discover_video_artifact_paths(self, experiment_dir: Path) -> List[Tuple[str, Path, Optional[int], Optional[int]]]:
+        if not experiment_dir.exists() or not experiment_dir.is_dir():
+            return []
+
+        discovered: List[Tuple[str, Path, Optional[int], Optional[int]]] = []
+        seen_ids: set[str] = set()
+        experiment_root = experiment_dir.resolve()
+
+        def is_safe_video_file(path: Path) -> bool:
+            if not path.is_file() or path.suffix.lower() not in PLAYABLE_VIDEO_EXTENSIONS:
+                return False
+            try:
+                path.resolve().relative_to(experiment_root)
+            except ValueError:
+                logger.warning(f"Skipping video artifact outside experiment directory: {path}")
+                return False
+            return True
+
+        videos_dir = experiment_dir / "videos"
+        if videos_dir.is_dir():
+            for path in sorted(videos_dir.iterdir()):
+                if not is_safe_video_file(path):
+                    continue
+                match = re.fullmatch(r"run_(\d{4,})", path.stem)
+                artifact_id = path.stem
+                if not SAFE_VIDEO_ARTIFACT_ID.fullmatch(artifact_id) or artifact_id in seen_ids:
+                    continue
+                run_number = int(match.group(1)) if match else None
+                discovered.append((artifact_id, path, None, run_number))
+                seen_ids.add(artifact_id)
+
+        for filename in PREFERRED_VIDEO_FILENAMES:
+            candidate = experiment_dir / filename
+            if is_safe_video_file(candidate):
+                artifact_id = "combined" if filename.startswith("simulation.") else candidate.stem
+                if artifact_id not in seen_ids:
+                    discovered.append((artifact_id, candidate, None, None))
+                    seen_ids.add(artifact_id)
+
+        candidates = [
+            path for path in experiment_dir.iterdir()
+            if is_safe_video_file(path)
+        ]
+        candidates.sort(key=lambda path: path.stat().st_mtime, reverse=True)
+        for path in candidates:
+            artifact_id = path.stem
+            if artifact_id == "simulation":
+                artifact_id = "combined"
+            if not SAFE_VIDEO_ARTIFACT_ID.fullmatch(artifact_id) or artifact_id in seen_ids:
+                continue
+            discovered.append((artifact_id, path, None, None))
+            seen_ids.add(artifact_id)
+
+        return discovered
+
+    def _video_artifact_info(
+        self,
+        experiment_id: str,
+        artifact_id: str,
+        video_path: Path,
+        *,
+        iteration: Optional[int],
+        run_number: Optional[int],
+        legacy_stream: bool = False,
+    ) -> VideoArtifactInfo:
+        stat = video_path.stat()
+        mime_type = PLAYABLE_VIDEO_EXTENSIONS.get(video_path.suffix.lower(), "application/octet-stream")
+        label = (
+            f"Iteration {iteration}"
+            if iteration is not None
+            else f"Run {run_number}"
+            if run_number is not None
+            else "Combined simulation"
+        )
+        stream_url = (
+            f"/api/results/video/{experiment_id}/stream"
+            if legacy_stream
+            else f"/api/results/video/{experiment_id}/artifacts/{artifact_id}/stream"
+        )
+        return VideoArtifactInfo(
+            available=True,
+            status="ready",
+            artifact_id=artifact_id,
+            label=label,
+            iteration=iteration,
+            run_number=run_number,
+            filename=video_path.name,
+            size=stat.st_size,
+            modified=datetime.fromtimestamp(stat.st_mtime).isoformat(),
+            mime_type=mime_type,
+            stream_url=stream_url,
+            message=None,
+        )
+
+    def _get_recorded_experiment_directory(self, experiment_id: str) -> Optional[Path]:
+        try:
+            from services import experiment_service as experiment_service_module
+            experiment_service = experiment_service_module.get_experiment_service()
+
+            actual_dirs = getattr(experiment_service, "_actual_output_dirs", {})
+            actual_output_dir = actual_dirs.get(experiment_id)
+            if actual_output_dir:
+                actual_path = Path(actual_output_dir)
+                if actual_path.exists():
+                    return actual_path
+
+            status_dict = getattr(experiment_service, "experiment_status", {}).get(experiment_id)
+            if not status_dict:
+                return None
+
+            output_dir = (
+                status_dict.get("output_directory")
+                if isinstance(status_dict, dict)
+                else getattr(status_dict, "output_directory", None)
+            )
+            if not output_dir:
+                return None
+
+            output_path = Path(output_dir)
+            return output_path if output_path.exists() else None
+        except Exception as e:
+            logger.debug(f"Could not resolve recorded output directory for video: {e}")
             return None
     
     async def create_experiment_archive(
@@ -445,17 +746,6 @@ class FileService:
             except Exception as e:
                 logger.debug(f"Could not get directory from ExperimentService: {e}")
             
-            # Check if there are fuzzing_* directories (these are the real experiment results)
-            # Look for fuzzing_* directories first since they contain the actual results
-            fuzzing_dirs = list(self.output_base_dir.glob("fuzzing_*"))
-            if fuzzing_dirs:
-                # Sort by modification time and return the most recent one that has results
-                fuzzing_dirs.sort(key=lambda p: p.stat().st_mtime, reverse=True)
-                for fuzzing_dir in fuzzing_dirs:
-                    if self._has_experiment_results(fuzzing_dir):
-                        logger.info(f"Found experiment directory via fuzzing pattern: {fuzzing_dir}")
-                        return fuzzing_dir
-            
             # Fallback: Handle different possible naming patterns (but verify they have results)
             possible_patterns = [
                 f"experiment_{experiment_id}",
@@ -591,4 +881,4 @@ def get_file_service() -> FileService:
     global _file_service
     if _file_service is None:
         _file_service = FileService()
-    return _file_service 
+    return _file_service

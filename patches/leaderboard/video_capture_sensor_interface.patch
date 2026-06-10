@@ -1,0 +1,57 @@
+diff --git a/leaderboard/envs/sensor_interface.py b/leaderboard/envs/sensor_interface.py
+index f77692a..f2abfbf 100644
+--- a/leaderboard/envs/sensor_interface.py
++++ b/leaderboard/envs/sensor_interface.py
+@@ -12,6 +12,9 @@ import carla
+ from srunner.scenariomanager.carla_data_provider import CarlaDataProvider
+ from srunner.scenariomanager.timer import GameTime
+ 
++_VIDEO_FRAME_COUNTS = {}
++_VIDEO_CAPTURE_WARNED = set()
++
+ 
+ def threaded(fn):
+     def wrapper(*args, **kwargs):
+@@ -159,6 +162,42 @@ class CallBack(object):
+         array = copy.deepcopy(array)
+         array = np.reshape(array, (image.height, image.width, 4))
+         self._data_provider.update_sensor(tag, array, image.frame)
++        self._capture_video_frame(image, tag)
++
++    def _capture_video_frame(self, image, tag):
++        frame_dir = os.environ.get("CAPCO_VIDEO_FRAME_DIR")
++        if not frame_dir:
++            return
++
++        sensor_id = os.environ.get("CAPCO_VIDEO_SENSOR_ID")
++        if sensor_id and str(tag) != sensor_id:
++            return
++
++        try:
++            stride = max(1, int(os.environ.get("CAPCO_VIDEO_FRAME_STRIDE", "5")))
++        except ValueError:
++            stride = 5
++        if image.frame % stride != 0:
++            return
++
++        try:
++            max_frames = max(1, int(os.environ.get("CAPCO_VIDEO_MAX_FRAMES", "600")))
++        except ValueError:
++            max_frames = 600
++
++        key = (frame_dir, str(tag))
++        count = _VIDEO_FRAME_COUNTS.get(key, 0)
++        if count >= max_frames:
++            return
++
++        try:
++            os.makedirs(frame_dir, exist_ok=True)
++            image.save_to_disk(os.path.join(frame_dir, "frame_%06d.png" % count))
++            _VIDEO_FRAME_COUNTS[key] = count + 1
++        except Exception as exc:
++            if key not in _VIDEO_CAPTURE_WARNED:
++                logging.warning("Failed to capture CAPCO video frame for sensor %s: %s", tag, exc)
++                _VIDEO_CAPTURE_WARNED.add(key)
+ 
+     def _parse_lidar_cb(self, lidar_data, tag):
+         points = np.frombuffer(lidar_data.raw_data, dtype=np.dtype('f4'))

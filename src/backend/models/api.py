@@ -17,6 +17,23 @@ class FileInfo(BaseModel):
     type: str = Field(description="MIME type")
 
 
+class VideoArtifactInfo(BaseModel):
+    """Browser-playable simulation video artifact metadata."""
+
+    available: bool = Field(description="Whether a playable video artifact is available")
+    status: str = Field(description="Artifact state: ready, running, missing, or error")
+    artifact_id: Optional[str] = Field(default=None, description="Opaque artifact identifier for selected streaming")
+    label: Optional[str] = Field(default=None, description="User-facing artifact label")
+    iteration: Optional[int] = Field(default=None, description="Optimization iteration represented by this artifact")
+    run_number: Optional[int] = Field(default=None, description="Scenario run number represented by this artifact")
+    filename: Optional[str] = Field(default=None, description="Video file name")
+    size: Optional[int] = Field(default=None, description="Video file size in bytes")
+    modified: Optional[str] = Field(default=None, description="Last modification time (ISO format)")
+    mime_type: Optional[str] = Field(default=None, description="Video MIME type")
+    stream_url: Optional[str] = Field(default=None, description="Relative URL for streaming the video")
+    message: Optional[str] = Field(default=None, description="Human-readable artifact state")
+
+
 class FilePreview(BaseModel):
     """Preview of file contents."""
     
@@ -92,4 +109,4 @@ class BulkOperationResult(BaseModel):
     success: int = Field(description="Successfully processed items")
     failed: int = Field(description="Failed items")
     errors: List[str] = Field(default=[], description="Error messages")
-    details: Optional[Dict[str, Any]] = Field(description="Additional details") 
+    details: Optional[Dict[str, Any]] = Field(description="Additional details")

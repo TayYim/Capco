@@ -11,6 +11,7 @@ import {
 } from '@heroicons/react/24/outline'
 import { motion } from 'framer-motion'
 import { apiClient } from '../services/api'
+import { formatDateTime, formatDurationSeconds, secondsBetweenTimestamps } from '../utils/timeFormat'
 import clsx from 'clsx'
 
 export function Dashboard() {
@@ -186,7 +187,7 @@ export function Dashboard() {
                   <div className="flex justify-between text-sm">
                     <span className="text-gray-500 dark:text-gray-400">Uptime</span>
                     <span className="text-gray-900 dark:text-white font-medium">
-                      {Math.round(systemInfo.uptime / 3600)}h
+                      {formatDurationSeconds(systemInfo.uptime)}
                     </span>
                   </div>
                 </div>
@@ -266,7 +267,13 @@ export function Dashboard() {
                     <div className="flex items-center space-x-3">
                       <div className="text-right">
                         <p className="text-xs text-gray-500 dark:text-gray-400">
-                          {new Date(experiment.created_at).toLocaleDateString()}
+                          {formatDateTime(experiment.created_at)}
+                        </p>
+                        <p className="text-xs text-gray-500 dark:text-gray-400">
+                          Run {formatDurationSeconds(
+                            experiment.duration_seconds ??
+                            secondsBetweenTimestamps(experiment.started_at || experiment.created_at, experiment.completed_at)
+                          )}
                         </p>
                         {experiment.collision_found !== undefined && (
                           <p className={clsx(

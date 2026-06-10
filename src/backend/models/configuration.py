@@ -137,6 +137,10 @@ class RewardFunctionConfig(BaseModel):
     name: str = Field(description="Reward function name")
     description: str = Field(description="Function description")
     parameters: Dict[str, Any] = Field(default={}, description="Function parameters")
+    parameter_ranges: Dict[str, Tuple[float, float]] = Field(default={}, description="Valid ranges for tunable parameters")
+    formula: Optional[str] = Field(default=None, description="Human-readable formula")
+    pseudocode: Optional[str] = Field(default=None, description="Short pseudocode for calculation")
+    variables: List[str] = Field(default=[], description="Variables available to the reward function")
     is_default: bool = Field(default=False, description="Whether this is the default function")
     is_active: bool = Field(default=True, description="Whether this function is available")
 
@@ -145,6 +149,7 @@ class SearchMethodConfig(BaseModel):
     """Configuration for search methods."""
     
     name: str = Field(description="Search method name")
+    label: Optional[str] = Field(default=None, description="Display label")
     description: str = Field(description="Method description")
     default_parameters: Dict[str, Any] = Field(description="Default method parameters")
     parameter_ranges: Dict[str, Tuple[float, float]] = Field(
@@ -164,4 +169,4 @@ class SystemInfo(BaseModel):
     available_reward_functions: List[RewardFunctionConfig] = Field(description="Available reward functions")
     system_status: ConfigurationStatus = Field(description="System status")
     uptime: float = Field(description="Server uptime in seconds")
-    active_experiments: int = Field(description="Number of active experiments") 
+    active_experiments: int = Field(description="Number of active experiments")

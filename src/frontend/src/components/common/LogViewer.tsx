@@ -33,6 +33,12 @@ export function LogViewer({ experimentId, isRunning, experimentStatus }: LogView
   const logsContainerRef = useRef<HTMLDivElement>(null)
   const websocketRef = useRef<WebSocket | null>(null)
 
+  useEffect(() => {
+    setLogs([])
+    setIsConnected(false)
+    setAutoScroll(true)
+  }, [experimentId])
+
   // WebSocket connection management
   useEffect(() => {
     if (!experimentId) return
@@ -132,7 +138,7 @@ export function LogViewer({ experimentId, isRunning, experimentStatus }: LogView
       }
     }
 
-    if (experimentId && logs.length === 0) {
+    if (experimentId) {
       fetchInitialLogs()
     }
   }, [experimentId])
@@ -186,11 +192,6 @@ export function LogViewer({ experimentId, isRunning, experimentStatus }: LogView
     }
   }
 
-  // Only show the log viewer if the experiment has been started or has logs
-  if (!isRunning && logs.length === 0 && experimentStatus === 'created') {
-    return null // Don't show component for brand new experiments
-  }
-
   return (
     <motion.div
       initial={{ opacity: 0, y: 20 }}
@@ -229,6 +230,8 @@ export function LogViewer({ experimentId, isRunning, experimentStatus }: LogView
 
             <button
               onClick={() => setIsExpanded(!isExpanded)}
+              aria-label={isExpanded ? 'Collapse experiment logs' : 'Expand experiment logs'}
+              aria-expanded={isExpanded}
               className="p-1 rounded hover:bg-gray-100 dark:hover:bg-gray-700"
             >
               {isExpanded ? (

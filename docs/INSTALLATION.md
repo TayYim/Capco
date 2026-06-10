@@ -11,12 +11,26 @@ These commands describe the current working path on this branch.
 conda activate capco
 pip install -r requirements.txt
 pip install -r src/backend/requirements.txt
+ffmpeg -version
 
 # Frontend dependencies and browser test runtime
 cd src/frontend
 npm install
 npx playwright install chromium
 cd ../..
+```
+
+After `dependencies/leaderboard` exists, apply the tracked runtime patches before
+simulation smokes or web video capture. The script is idempotent and covers the
+CapCo Apollo agent patch plus the video frame capture hook used to generate
+per-experiment clips.
+
+`ffmpeg` must be available on `PATH` for the runner to compress captured frames
+into `simulation.mp4`; without it, simulations still complete but no browser
+video artifact is produced.
+
+```bash
+./scripts/apply_runtime_patches.sh
 ```
 
 Run the focused verification suite:
@@ -105,8 +119,8 @@ been verified through both `sim_runner.py --agent apollo` and the web
 create/start workflow. Medium and default Apollo routes still need a dedicated
 simulator/planning lifecycle debug pass and should not be documented as
 generally working. The Apollo short route also requires applying
-`patches/leaderboard/apollo_agent_capco.patch` with
-`./scripts/apply_runtime_patches.sh` after cloning `dependencies/leaderboard`.
+the tracked runtime patches with `./scripts/apply_runtime_patches.sh` after
+cloning `dependencies/leaderboard`.
 
 ## Prerequisites
 

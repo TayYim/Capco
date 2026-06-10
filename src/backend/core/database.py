@@ -52,6 +52,9 @@ class ExperimentRecord(Base):
     pso_c2 = Column(Float, nullable=True)
     ga_pop_size = Column(Integer, nullable=True)
     ga_prob_mut = Column(Float, nullable=True)
+    search_parameters = Column(Text, nullable=True)
+    reward_config = Column(Text, nullable=True)
+    custom_reward_formula = Column(Text, nullable=True)
     
     # Status and timing
     status = Column(String, default="created")  # created, running, completed, failed, stopped
@@ -89,6 +92,9 @@ def migrate_database():
             "scenarios_this_iteration",
             "ALTER TABLE experiments ADD COLUMN scenarios_this_iteration INTEGER DEFAULT 0",
         ),
+        ("search_parameters", "ALTER TABLE experiments ADD COLUMN search_parameters TEXT"),
+        ("reward_config", "ALTER TABLE experiments ADD COLUMN reward_config TEXT"),
+        ("custom_reward_formula", "ALTER TABLE experiments ADD COLUMN custom_reward_formula TEXT"),
     ]
 
     try:

@@ -19,6 +19,7 @@ import subprocess
 import sys
 import time
 import math
+import csv
 from contextlib import suppress
 
 # Add path for utilities
@@ -118,6 +119,41 @@ from core.database import (
 settings = get_settings()
 logger = logging.getLogger(__name__)
 
+POPULATION_SEARCH_METHODS = {"pso", "ga", "de"}
+
+
+def _json_loads_dict(value: Any) -> Dict[str, Any]:
+    """Parse a JSON object stored in the database."""
+    if not value:
+        return {}
+    if isinstance(value, dict):
+        return value
+    try:
+        parsed = json.loads(value)
+        return parsed if isinstance(parsed, dict) else {}
+    except (TypeError, ValueError):
+        return {}
+
+
+def _json_dumps_dict(value: Optional[Dict[str, Any]]) -> Optional[str]:
+    """Serialize a small JSON object for database storage."""
+    if not value:
+        return None
+    return json.dumps(value, sort_keys=True)
+
+
+def _parse_datetime(value: Any) -> Optional[datetime]:
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        return value
+    if isinstance(value, str):
+        try:
+            return datetime.fromisoformat(value)
+        except ValueError:
+            return None
+    return None
+
 
 def sanitize_float_value(value: Any) -> Optional[float]:
     """
@@ -158,21 +194,101 @@ class ExperimentService:
         """Calculate total number of scenarios to be executed."""
         if search_method == 'random':
             return iterations
-        elif search_method in ['pso', 'ga']:
+        elif search_method in POPULATION_SEARCH_METHODS:
             if population_size is None:
                 # Default population sizes
-                population_size = 20 if search_method == 'pso' else 30
+                population_size = {"pso": 20, "ga": 30, "de": 20}.get(search_method, 1)
             return iterations * population_size
         return iterations
+
+    def _clamp_count(self, value: Any, lower: int = 0, upper: Optional[int] = None) -> int:
+        """Convert a counter to int and clamp it inside a valid range."""
+        try:
+            count = int(value or 0)
+        except (TypeError, ValueError):
+            count = lower
+        count = max(lower, count)
+        if upper is not None:
+            count = min(count, upper)
+        return count
+
+    def _iteration_from_completed_scenarios(
+        self,
+        search_method: str,
+        scenarios_executed: int,
+        population_size: Optional[int],
+        total_iterations: int,
+    ) -> int:
+        """Convert completed scenario count into completed optimization iterations."""
+        if search_method not in POPULATION_SEARCH_METHODS:
+            return self._clamp_count(scenarios_executed, upper=total_iterations)
+        if not population_size:
+            return 0
+        completed_iterations = scenarios_executed // population_size
+        return self._clamp_count(completed_iterations, upper=total_iterations)
+
+    def _get_search_parameters_from_config(self, config: dict) -> Dict[str, Any]:
+        """Build a JSON-serializable method parameter object from config."""
+        search_params = dict(config.get("search_parameters") or {})
+        for key in (
+            "pso_pop_size", "pso_w", "pso_c1", "pso_c2",
+            "ga_pop_size", "ga_prob_mut",
+            "de_pop_size", "de_mutation", "de_recombination",
+            "sa_initial_temperature", "sa_cooling_rate", "sa_step_scale",
+            "bo_initial_samples", "bo_candidate_pool", "bo_exploration",
+        ):
+            if key in config and config.get(key) is not None and key not in search_params:
+                search_params[key] = config.get(key)
+        return search_params
+
+    def _get_search_parameters_from_record(self, record) -> Dict[str, Any]:
+        """Read method parameters from JSON with legacy column fallbacks."""
+        search_params = _json_loads_dict(getattr(record, "search_parameters", None))
+        for key in ("pso_pop_size", "pso_w", "pso_c1", "pso_c2", "ga_pop_size", "ga_prob_mut"):
+            value = getattr(record, key, None)
+            if value is not None and key not in search_params:
+                search_params[key] = value
+        return search_params
 
     def _get_population_size_from_config(self, config: dict) -> int:
         """Extract population size from experiment configuration."""
         search_method = config.get('search_method', 'random')
+        search_params = self._get_search_parameters_from_config(config)
         if search_method == 'pso':
-            return config.get('pso_pop_size', 20)
+            return int(search_params.get('pso_pop_size', 20))
         elif search_method == 'ga':
-            return config.get('ga_pop_size', 30)
-        return 1  # For random method
+            return int(search_params.get('ga_pop_size', 30))
+        elif search_method == 'de':
+            return int(search_params.get('de_pop_size', 20))
+        return 1  # For single-evaluation methods
+
+    def _get_population_size_from_record(self, record) -> Optional[int]:
+        search_method = getattr(record, "search_method", "random")
+        search_params = self._get_search_parameters_from_record(record)
+        if search_method == "pso":
+            return int(search_params.get("pso_pop_size", 20))
+        if search_method == "ga":
+            return int(search_params.get("ga_pop_size", 30))
+        if search_method == "de":
+            return int(search_params.get("de_pop_size", 20))
+        return None
+
+    def _duration_seconds_from_status(self, status_dict: dict) -> Optional[float]:
+        """Return server-computed execution duration from server timestamps."""
+        start = _parse_datetime(status_dict.get("started_at"))
+        end = _parse_datetime(status_dict.get("completed_at"))
+
+        if not start:
+            elapsed = (status_dict.get("progress") or {}).get("elapsed_time")
+            return sanitize_float_value(elapsed)
+
+        if not end and status_dict.get("status") == "running":
+            end = datetime.now(tz=start.tzinfo) if start.tzinfo else datetime.now()
+        if not end:
+            elapsed = (status_dict.get("progress") or {}).get("elapsed_time")
+            return sanitize_float_value(elapsed)
+
+        return max((end - start).total_seconds(), 0.0)
 
     def _create_progress_from_database_record(self, record) -> Optional[dict]:
         """Create progress dictionary from database record."""
@@ -182,35 +298,34 @@ class ExperimentService:
         search_method = getattr(record, 'search_method', 'random')
         num_iterations = getattr(record, 'num_iterations', 10)
 
-        # Get population size from record or defaults
-        population_size = None
-        if search_method == 'pso':
-            population_size = getattr(record, 'pso_pop_size', 20)
-        elif search_method == 'ga':
-            population_size = getattr(record, 'ga_pop_size', 30)
+        # Get population size from JSON parameters, legacy columns, or defaults
+        population_size = self._get_population_size_from_record(record)
 
         # Calculate total scenarios
         total_scenarios = self._calculate_total_scenarios(search_method, num_iterations, population_size)
 
         # Get current progress from database record
-        current_iteration = getattr(record, 'current_iteration', 0)
-        scenarios_executed = getattr(record, 'scenarios_executed', 0)
-        scenarios_this_iteration = getattr(record, 'scenarios_this_iteration', 0)
+        current_iteration = self._clamp_count(getattr(record, 'current_iteration', 0), upper=num_iterations)
+        scenarios_executed = self._clamp_count(
+            getattr(record, 'scenarios_executed', 0),
+            upper=total_scenarios
+        )
+        scenarios_this_iteration = self._clamp_count(
+            getattr(record, 'scenarios_this_iteration', 0),
+            upper=population_size if population_size else 1
+        )
 
         # For completed experiments, ensure we show the final iteration count
         experiment_status = getattr(record, 'status', 'created')
         if experiment_status in ['completed', 'failed', 'stopped']:
             # If current_iteration is 0 but experiment is completed, assume it completed all iterations
             if current_iteration == 0 and scenarios_executed > 0:
-                # For random method, iteration count equals scenarios executed (since each iteration = 1 scenario)
-                if search_method == 'random':
-                    current_iteration = scenarios_executed
-                else:
-                    # For PSO/GA, if we have scenarios but no iteration count, estimate based on population size
-                    if population_size and population_size > 0:
-                        current_iteration = max(1, scenarios_executed // population_size)
-                    else:
-                        current_iteration = max(1, scenarios_executed // 10)  # Fallback estimate
+                current_iteration = self._iteration_from_completed_scenarios(
+                    search_method,
+                    scenarios_executed,
+                    population_size,
+                    num_iterations
+                )
 
             # Ensure current_iteration doesn't exceed total_iterations
             current_iteration = min(current_iteration, num_iterations)
@@ -231,7 +346,7 @@ class ExperimentService:
             "recent_rewards": [],  # Runtime-only data
             "reward_history": [],  # Runtime-only data for charting
             "search_method": search_method,
-            "population_size": population_size if search_method != 'random' else None
+            "population_size": population_size if search_method in POPULATION_SEARCH_METHODS else None
         }
 
     def _load_experiments_from_database(self):
@@ -258,6 +373,9 @@ class ExperimentService:
                     created_at = getattr(record, 'created_at', None)
                     started_at = getattr(record, 'started_at', None)
                     completed_at = getattr(record, 'completed_at', None)
+                    search_parameters = self._get_search_parameters_from_record(record)
+                    reward_config = _json_loads_dict(getattr(record, "reward_config", None))
+                    custom_reward_formula = getattr(record, "custom_reward_formula", None)
 
                     # Get experiment name (with fallback for legacy experiments)
                     experiment_name = getattr(record, 'name', None)
@@ -281,7 +399,11 @@ class ExperimentService:
                             "headless": getattr(record, 'headless', False),
                             "random_seed": getattr(record, 'random_seed', 42),
                             "reward_function": getattr(record, 'reward_function', 'ttc'),
-                            "agent": getattr(record, 'agent', 'ba')
+                            "agent": getattr(record, 'agent', 'ba'),
+                            "search_parameters": search_parameters or None,
+                            "reward_config": reward_config or None,
+                            "custom_reward_formula": custom_reward_formula,
+                            **search_parameters,
                         },
                         "created_at": created_at.isoformat() if created_at else None,
                         "started_at": started_at.isoformat() if started_at else None,
@@ -357,7 +479,14 @@ class ExperimentService:
         # Save to database
         try:
             # Prepare method-specific parameters for database
-            db_params = {}
+            config_dict_for_storage = config.dict()
+            search_parameters = self._get_search_parameters_from_config(config_dict_for_storage)
+            reward_config = config_dict_for_storage.get("reward_config") or {}
+            db_params = {
+                "search_parameters": _json_dumps_dict(search_parameters),
+                "reward_config": _json_dumps_dict(reward_config),
+                "custom_reward_formula": config_dict_for_storage.get("custom_reward_formula"),
+            }
             if config.search_method.value == 'pso':
                 db_params.update({
                     'pso_pop_size': getattr(config, 'pso_pop_size', 20),
@@ -413,7 +542,7 @@ class ExperimentService:
             recent_rewards=[],
             reward_history=[],
             search_method=config.search_method.value,
-            population_size=population_size if config.search_method.value != 'random' else None
+            population_size=population_size if config.search_method.value in POPULATION_SEARCH_METHODS else None
         )
 
         # Create experiment status
@@ -583,25 +712,27 @@ class ExperimentService:
                 status_enum = ExperimentStatusEnum.CREATED
 
             # Parse timestamps safely
-            created_at = datetime.utcnow()
-            if status_dict.get("created_at"):
-                try:
-                    if isinstance(status_dict["created_at"], str):
-                        created_at = datetime.fromisoformat(status_dict["created_at"])
-                    else:
-                        created_at = status_dict["created_at"]
-                except (ValueError, TypeError):
-                    pass
-
-            completed_at = None
-            if status_dict.get("completed_at"):
-                try:
-                    if isinstance(status_dict["completed_at"], str):
-                        completed_at = datetime.fromisoformat(status_dict["completed_at"])
-                    else:
-                        completed_at = status_dict["completed_at"]
-                except (ValueError, TypeError):
-                    pass
+            created_at = _parse_datetime(status_dict.get("created_at")) or datetime.utcnow()
+            started_at = _parse_datetime(status_dict.get("started_at"))
+            completed_at = _parse_datetime(status_dict.get("completed_at"))
+            server_time = datetime.now()
+            planned_iterations = config.get("num_iterations")
+            completed_iterations = self._clamp_count(
+                progress.get("current_iteration", 0),
+                upper=planned_iterations if planned_iterations else None,
+            )
+            planned_scenarios = progress.get("total_scenarios")
+            if planned_scenarios is None and planned_iterations:
+                population_size = self._get_population_size_from_config(config)
+                planned_scenarios = self._calculate_total_scenarios(
+                    config.get("search_method", "random"),
+                    planned_iterations,
+                    population_size,
+                )
+            completed_scenarios = self._clamp_count(
+                progress.get("scenarios_executed", 0),
+                upper=planned_scenarios,
+            )
 
             experiments.append(ExperimentListItem(
                 id=exp_id,
@@ -616,7 +747,14 @@ class ExperimentService:
                 completed_at=completed_at,
                 collision_found=progress.get("collision_found", False),
                 best_reward=sanitize_float_value(progress.get("best_reward", None)),
-                total_iterations=progress.get("current_iteration", 0)
+                total_iterations=completed_iterations,
+                started_at=started_at,
+                duration_seconds=self._duration_seconds_from_status(status_dict),
+                server_time=server_time,
+                planned_iterations=planned_iterations,
+                completed_iterations=completed_iterations,
+                planned_scenarios=planned_scenarios,
+                completed_scenarios=completed_scenarios,
             ))
 
         # Apply pagination
@@ -739,7 +877,25 @@ class ExperimentService:
             headless=original_config.get("headless", False),
             random_seed=original_config.get("random_seed", 42),
             reward_function=RewardFunctionEnum(original_config.get("reward_function", "ttc")),
-            agent=original_config.get("agent", "ba")
+            agent=original_config.get("agent", "ba"),
+            pso_pop_size=original_config.get("pso_pop_size", 20),
+            pso_w=original_config.get("pso_w", 0.9),
+            pso_c1=original_config.get("pso_c1", 0.5),
+            pso_c2=original_config.get("pso_c2", 0.3),
+            ga_pop_size=original_config.get("ga_pop_size", 30),
+            ga_prob_mut=original_config.get("ga_prob_mut", 0.1),
+            de_pop_size=original_config.get("de_pop_size", 20),
+            de_mutation=original_config.get("de_mutation", 0.8),
+            de_recombination=original_config.get("de_recombination", 0.7),
+            sa_initial_temperature=original_config.get("sa_initial_temperature", 5.0),
+            sa_cooling_rate=original_config.get("sa_cooling_rate", 0.85),
+            sa_step_scale=original_config.get("sa_step_scale", 0.2),
+            bo_initial_samples=original_config.get("bo_initial_samples", 3),
+            bo_candidate_pool=original_config.get("bo_candidate_pool", 64),
+            bo_exploration=original_config.get("bo_exploration", 1.0),
+            search_parameters=original_config.get("search_parameters"),
+            reward_config=original_config.get("reward_config"),
+            custom_reward_formula=original_config.get("custom_reward_formula"),
         )
 
         # Create the duplicated experiment
@@ -842,6 +998,8 @@ class ExperimentService:
             # Wait a moment after cleanup
             time.sleep(2)
 
+            search_parameters = self._get_search_parameters_from_config(config_dict)
+
             # Create a configuration file for the subprocess
             config_file = output_dir / "experiment_config.json"
             with open(config_file, 'w') as f:
@@ -855,6 +1013,9 @@ class ExperimentService:
                     "headless": config_dict["headless"],
                     "random_seed": config_dict["random_seed"],
                     "reward_function": config_dict["reward_function"],
+                    "reward_config": config_dict.get("reward_config"),
+                    "custom_reward_formula": config_dict.get("custom_reward_formula"),
+                    "search_parameters": search_parameters,
                     "output_directory": str(output_dir)
                 }, f, indent=2)
 
@@ -885,26 +1046,59 @@ class ExperimentService:
                 "--timeout", str(config_dict["timeout_seconds"]),
                 "--seed", str(config_dict["random_seed"]),
                 "--reward-function", config_dict["reward_function"],
-                "--agent", config_dict.get("agent", "ba")  # Add agent parameter with default
+                "--agent", config_dict.get("agent", "ba"),  # Add agent parameter with default
+                "--output-dir", str(output_dir),
             ]
 
             # Add PSO parameters if using PSO method
             if config_dict["search_method"] == "pso":
-                if "pso_pop_size" in config_dict:
-                    cmd.extend(["--pso-pop-size", str(config_dict["pso_pop_size"])])
-                if "pso_w" in config_dict:
-                    cmd.extend(["--pso-w", str(config_dict["pso_w"])])
-                if "pso_c1" in config_dict:
-                    cmd.extend(["--pso-c1", str(config_dict["pso_c1"])])
-                if "pso_c2" in config_dict:
-                    cmd.extend(["--pso-c2", str(config_dict["pso_c2"])])
+                if "pso_pop_size" in search_parameters:
+                    cmd.extend(["--pso-pop-size", str(search_parameters["pso_pop_size"])])
+                if "pso_w" in search_parameters:
+                    cmd.extend(["--pso-w", str(search_parameters["pso_w"])])
+                if "pso_c1" in search_parameters:
+                    cmd.extend(["--pso-c1", str(search_parameters["pso_c1"])])
+                if "pso_c2" in search_parameters:
+                    cmd.extend(["--pso-c2", str(search_parameters["pso_c2"])])
 
             # Add GA parameters if using GA method
             elif config_dict["search_method"] == "ga":
-                if "ga_pop_size" in config_dict:
-                    cmd.extend(["--ga-pop-size", str(config_dict["ga_pop_size"])])
-                if "ga_prob_mut" in config_dict:
-                    cmd.extend(["--ga-prob-mut", str(config_dict["ga_prob_mut"])])
+                if "ga_pop_size" in search_parameters:
+                    cmd.extend(["--ga-pop-size", str(search_parameters["ga_pop_size"])])
+                if "ga_prob_mut" in search_parameters:
+                    cmd.extend(["--ga-prob-mut", str(search_parameters["ga_prob_mut"])])
+
+            # Add DE parameters
+            elif config_dict["search_method"] == "de":
+                if "de_pop_size" in search_parameters:
+                    cmd.extend(["--de-pop-size", str(search_parameters["de_pop_size"])])
+                if "de_mutation" in search_parameters:
+                    cmd.extend(["--de-mutation", str(search_parameters["de_mutation"])])
+                if "de_recombination" in search_parameters:
+                    cmd.extend(["--de-recombination", str(search_parameters["de_recombination"])])
+
+            # Add SA parameters
+            elif config_dict["search_method"] == "sa":
+                if "sa_initial_temperature" in search_parameters:
+                    cmd.extend(["--sa-initial-temperature", str(search_parameters["sa_initial_temperature"])])
+                if "sa_cooling_rate" in search_parameters:
+                    cmd.extend(["--sa-cooling-rate", str(search_parameters["sa_cooling_rate"])])
+                if "sa_step_scale" in search_parameters:
+                    cmd.extend(["--sa-step-scale", str(search_parameters["sa_step_scale"])])
+
+            # Add BO parameters
+            elif config_dict["search_method"] == "bo":
+                if "bo_initial_samples" in search_parameters:
+                    cmd.extend(["--bo-initial-samples", str(search_parameters["bo_initial_samples"])])
+                if "bo_candidate_pool" in search_parameters:
+                    cmd.extend(["--bo-candidate-pool", str(search_parameters["bo_candidate_pool"])])
+                if "bo_exploration" in search_parameters:
+                    cmd.extend(["--bo-exploration", str(search_parameters["bo_exploration"])])
+
+            if config_dict.get("reward_config"):
+                cmd.extend(["--reward-config-json", json.dumps(config_dict["reward_config"], sort_keys=True)])
+            if config_dict.get("custom_reward_formula"):
+                cmd.extend(["--custom-reward-formula", str(config_dict["custom_reward_formula"])])
 
             if config_dict["headless"]:
                 cmd.append("--headless")
@@ -1050,19 +1244,7 @@ class ExperimentService:
 
             if return_code == 0 and has_valid_results:
                 logger.info(f"Experiment {experiment_id} completed successfully (return_code={return_code}, has_results={has_results})")
-
-                # Ensure final iteration count is set correctly for completed experiments
-                async with self._status_locks.get(experiment_id, asyncio.Lock()):
-                    status_dict = self.experiment_status.get(experiment_id, {})
-                    current_progress = status_dict.get("progress", {})
-                    total_iterations = status_dict.get("config", {}).get("num_iterations", 0)
-
-                    if current_progress and total_iterations > 0:
-                        current_iter = current_progress.get("current_iteration", 0)
-                        # If experiment completed successfully but current iteration is less than total, set it to total
-                        if current_iter < total_iterations:
-                            current_progress["current_iteration"] = total_iterations
-                            logger.info(f"Setting final iteration count for completed experiment {experiment_id}: {total_iterations}/{total_iterations}")
+                await self._reconcile_progress_from_result_files(experiment_id, dirs_to_check)
 
                 await self._update_experiment_status(
                     experiment_id,
@@ -1213,14 +1395,8 @@ class ExperimentService:
             config = self.experiment_status[experiment_id].get("config", {})
             search_method = config.get("search_method", "random")
 
-            # Get population size for PSO/GA methods
-            population_size = None
-            if search_method == "pso":
-                population_size = config.get("pso_pop_size", 20)
-            elif search_method == "ga":
-                population_size = config.get("ga_pop_size", 30)
-            else:
-                population_size = 1  # Random method
+            # Get population size for population-based methods
+            population_size = self._get_population_size_from_config(config)
 
             # Use async lock to prevent concurrent modification
             if experiment_id not in self._status_locks:
@@ -1246,7 +1422,7 @@ class ExperimentService:
                         "recent_rewards": [],
                         "reward_history": [],
                         "search_method": search_method,
-                        "population_size": population_size if search_method != 'random' else None
+                        "population_size": population_size if search_method in POPULATION_SEARCH_METHODS else None
                     }
 
                 progress = self.experiment_status[experiment_id]["progress"]
@@ -1275,7 +1451,7 @@ class ExperimentService:
                         progress["current_iteration"] = iteration_num
 
                         # Reset scenarios count for this iteration
-                        if search_method != "random":
+                        if search_method in POPULATION_SEARCH_METHODS:
                             progress["scenarios_this_iteration"] = 0
 
                         logger.info(f"Started iteration {iteration_num} for {experiment_id}")
@@ -1313,7 +1489,7 @@ class ExperimentService:
                         # One scenario completed - increment counters
                         progress["scenarios_executed"] += 1
 
-                        if search_method != "random":
+                        if search_method in POPULATION_SEARCH_METHODS:
                             progress["scenarios_this_iteration"] += 1
                             # Ensure we don't exceed population size for current iteration
                             if progress["scenarios_this_iteration"] > population_size:
@@ -1385,7 +1561,7 @@ class ExperimentService:
                         scenarios_count = int(progress_message.split(":")[1].strip())
 
                         # This tells us how many scenarios were executed in the current iteration
-                        if search_method != "random":
+                        if search_method in POPULATION_SEARCH_METHODS:
                             progress["scenarios_this_iteration"] = scenarios_count
 
                         logger.info(f"Scenarios executed in current iteration for {experiment_id}: {scenarios_count}")
@@ -1399,8 +1575,8 @@ class ExperimentService:
                     try:
                         iteration_num = int(progress_message.split()[-1])
 
-                        # For PSO/GA, when an iteration ends, reset the scenarios count for next iteration
-                        if search_method != "random":
+                        # For population methods, when an iteration ends, reset count for next iteration
+                        if search_method in POPULATION_SEARCH_METHODS:
                             progress["scenarios_this_iteration"] = 0
 
                         logger.info(f"Ended iteration {iteration_num} for {experiment_id}")
@@ -1485,14 +1661,119 @@ class ExperimentService:
             # Legacy "Results saved to:" pattern for output directory detection
             elif "results saved to:" in line_lower:
                 try:
-                    actual_path = line_str.split(":")[-1].strip()
-                    self._actual_output_dirs[experiment_id] = actual_path
-                    logger.info(f"Captured actual output directory for {experiment_id}: {actual_path}")
+                    actual_path = self._extract_results_output_directory(line_str)
+                    if actual_path:
+                        self._actual_output_dirs[experiment_id] = str(actual_path)
+                        logger.info(f"Captured actual output directory for {experiment_id}: {actual_path}")
                 except Exception:
                     pass
 
         except Exception as e:
             logger.debug(f"Could not parse legacy patterns from line: {line_str} - {e}")
+
+    def _extract_results_output_directory(self, line_str: str) -> Optional[Path]:
+        output_path_text = line_str.split(":", 1)[-1].strip()
+        if not output_path_text:
+            return None
+
+        output_path = Path(output_path_text)
+        if output_path.is_file():
+            return output_path.parent
+        if output_path.is_dir():
+            return output_path
+        if output_path.suffix and output_path.parent.exists():
+            return output_path.parent
+        return None
+
+    def _count_csv_data_rows(self, file_path: Path) -> Optional[int]:
+        if not file_path.exists():
+            return None
+
+        try:
+            with file_path.open("r", newline="", encoding="utf-8", errors="replace") as f:
+                reader = csv.reader(f)
+                next(reader, None)
+                return sum(1 for row in reader if any(cell.strip() for cell in row))
+        except Exception as e:
+            logger.warning(f"Failed to count rows in {file_path}: {e}")
+            return None
+
+    async def _reconcile_progress_from_result_files(
+        self,
+        experiment_id: str,
+        directories: List[Path],
+    ) -> None:
+        if experiment_id not in self.experiment_status:
+            return
+
+        status_dict = self.experiment_status[experiment_id]
+        progress = status_dict.get("progress") or {}
+        config = status_dict.get("config") or {}
+        search_method = config.get("search_method", "random")
+        total_iterations = config.get("num_iterations", progress.get("total_iterations", 0))
+        population_size = progress.get("population_size")
+        if search_method in POPULATION_SEARCH_METHODS:
+            population_size = self._get_population_size_from_config(config)
+
+        total_scenarios = progress.get("total_scenarios") or self._calculate_total_scenarios(
+            search_method,
+            total_iterations,
+            population_size if search_method in POPULATION_SEARCH_METHODS else 1,
+        )
+
+        row_count = None
+        for directory in directories:
+            if not directory or not directory.exists():
+                continue
+            for filename in ("experiment_results.csv", "search_history.csv"):
+                candidate_count = self._count_csv_data_rows(directory / filename)
+                if candidate_count is not None:
+                    row_count = candidate_count
+                    break
+            if row_count is not None:
+                break
+
+        if row_count is None:
+            return
+
+        scenarios_executed = self._clamp_count(row_count, upper=total_scenarios)
+        current_iteration = self._iteration_from_completed_scenarios(
+            search_method,
+            scenarios_executed,
+            population_size,
+            total_iterations,
+        )
+        if search_method not in POPULATION_SEARCH_METHODS:
+            scenarios_this_iteration = 1 if scenarios_executed > 0 else 0
+        elif population_size:
+            scenarios_this_iteration = scenarios_executed % population_size
+            if scenarios_executed > 0 and scenarios_this_iteration == 0:
+                scenarios_this_iteration = population_size
+        else:
+            scenarios_this_iteration = 0
+
+        async with self._status_locks.get(experiment_id, asyncio.Lock()):
+            status_dict = self.experiment_status.get(experiment_id, {})
+            progress = status_dict.get("progress") or {}
+            progress.update({
+                "current_iteration": current_iteration,
+                "total_iterations": total_iterations,
+                "scenarios_executed": scenarios_executed,
+                "total_scenarios": total_scenarios,
+                "scenarios_this_iteration": self._clamp_count(
+                    scenarios_this_iteration,
+                    upper=population_size if search_method in POPULATION_SEARCH_METHODS else 1,
+                ),
+                "search_method": search_method,
+                "population_size": population_size if search_method in POPULATION_SEARCH_METHODS else None,
+            })
+            status_dict["progress"] = progress
+            logger.info(
+                "Reconciled progress for %s from result rows: scenarios %s/%s",
+                experiment_id,
+                scenarios_executed,
+                total_scenarios,
+            )
 
     async def _update_experiment_status(
         self,

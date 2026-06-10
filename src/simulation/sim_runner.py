@@ -19,6 +19,7 @@ import argparse
 import subprocess
 import sys
 import os
+import math
 import select
 import termios
 import tty
@@ -49,7 +50,10 @@ except (ImportError, RuntimeError) as e:
 sys.path.insert(0, str(Path(__file__).parent.parent))
 from utils.xml_utils import display_route_info, parse_route_scenarios, validate_route_exists
 from utils.parameter_range_manager import ParameterRangeManager
-from rewards import RewardRegistry
+from rewards import RewardRegistry, compile_custom_reward_formula, validate_custom_reward_formula
+
+
+POPULATION_SEARCH_METHODS = {"pso", "ga", "de"}
 
 
 def load_env_config(config_path: Optional[Union[str, Path]] = None) -> Dict[str, str]:
@@ -215,6 +219,7 @@ def search_method_decorator(method_name: str):
                 
                 # Save all results
                 self._save_search_results()
+                self._create_simulation_video()
                 
                 self.logger.info(f"Search completed. Method: {method_name}")
                 self.logger.info(f"Results saved to: {self.output_dir}")
@@ -267,7 +272,7 @@ class ScenarioFuzzer:
     """
     
     # Class-level configuration
-    SUPPORTED_SEARCH_METHODS = ['random', 'pso', 'ga'] if SKO_AVAILABLE else ['random']
+    SUPPORTED_SEARCH_METHODS = ['random', 'de', 'sa', 'bo', 'pso', 'ga'] if SKO_AVAILABLE else ['random', 'de', 'sa', 'bo']
     SUPPORTED_AGENTS = ['ba', 'apollo']
     
     def __init__(self, 
@@ -282,6 +287,10 @@ class ScenarioFuzzer:
                  restart_gap: int = 5,
                  reward_function: str = "ttc",
                  agent: str = "ba",
+                 output_directory: Optional[Union[str, Path]] = None,
+                 record_video: bool = True,
+                 video_frame_stride: int = 5,
+                 video_fps: int = 10,
                  # PSO parameters
                  pso_pop_size: int = 20,
                  pso_w: float = 0.8,
@@ -289,13 +298,28 @@ class ScenarioFuzzer:
                  pso_c2: float = 0.5,
                  # GA parameters
                  ga_pop_size: int = 50,
-                 ga_prob_mut: float = 0.1):
+                 ga_prob_mut: float = 0.1,
+                 # Differential Evolution parameters
+                 de_pop_size: int = 20,
+                 de_mutation: float = 0.8,
+                 de_recombination: float = 0.7,
+                 # Simulated Annealing parameters
+                 sa_initial_temperature: float = 5.0,
+                 sa_cooling_rate: float = 0.85,
+                 sa_step_scale: float = 0.2,
+                 # Bayesian Optimization parameters
+                 bo_initial_samples: int = 3,
+                 bo_candidate_pool: int = 64,
+                 bo_exploration: float = 1.0,
+                 # Reward configuration
+                 reward_config: Optional[Dict[str, float]] = None,
+                 custom_reward_formula: Optional[str] = None):
         """
         Initialize the scenario fuzzer.
         
         Args:
             route_id: ID of the route to fuzz
-            search_method: Search algorithm to use ('random', 'pso', 'ga')
+            search_method: Search algorithm to use ('random', 'pso', 'ga', 'de', 'sa', 'bo')
             num_iterations: Number of search iterations
             route_file: Name of the route file
             timeout_seconds: Timeout for each simulation
@@ -305,6 +329,10 @@ class ScenarioFuzzer:
             reward_function: Name of the reward function to use
             restart_gap: Number of runs before restarting CARLA
             agent: Agent type to use ('ba' for Behavior Agent, 'apollo' for Apollo)
+            output_directory: Optional explicit output directory
+            record_video: Capture and compress a browser-playable simulation clip
+            video_frame_stride: Save one video frame per N CARLA camera frames
+            video_fps: Output video frame rate
             pso_pop_size: PSO population size
             pso_w: PSO inertia weight
             pso_c1: PSO cognitive parameter
@@ -331,6 +359,9 @@ class ScenarioFuzzer:
         self.agent = agent
         self.timeout_seconds = timeout_seconds
         self.headless = headless
+        self.record_video = record_video
+        self.video_frame_stride = max(1, int(video_frame_stride))
+        self.video_fps = max(1, int(video_fps))
         
         # Agent-specific configuration
         self.restart_gap = 1 if agent == "apollo" else restart_gap  # Apollo needs frequent restarts
@@ -365,13 +396,36 @@ class ScenarioFuzzer:
         # GA parameters
         self.ga_pop_size = ga_pop_size
         self.ga_prob_mut = ga_prob_mut
+
+        # Differential Evolution parameters
+        self.de_pop_size = de_pop_size
+        self.de_mutation = de_mutation
+        self.de_recombination = de_recombination
+
+        # Simulated Annealing parameters
+        self.sa_initial_temperature = sa_initial_temperature
+        self.sa_cooling_rate = sa_cooling_rate
+        self.sa_step_scale = sa_step_scale
+
+        # Bayesian Optimization parameters
+        self.bo_initial_samples = bo_initial_samples
+        self.bo_candidate_pool = bo_candidate_pool
+        self.bo_exploration = bo_exploration
         
         # Reward function configuration
         self.reward_function_name = reward_function
+        self.reward_config = reward_config or {}
+        self.custom_reward_formula = custom_reward_formula
         try:
-            self.reward_function = RewardRegistry.get_function(reward_function)
+            if reward_function == "custom":
+                if not custom_reward_formula:
+                    raise ValueError("custom reward requires --custom-reward-formula")
+                validate_custom_reward_formula(custom_reward_formula)
+                self.reward_function = compile_custom_reward_formula(custom_reward_formula)
+            else:
+                self.reward_function = RewardRegistry.get_function(reward_function)
         except ValueError as e:
-            available_functions = RewardRegistry.list_functions()
+            available_functions = RewardRegistry.list_functions() + ["custom"]
             raise ValueError(f"Invalid reward function '{reward_function}'. Available: {available_functions}") from e
         
         # Search state management
@@ -391,9 +445,14 @@ class ScenarioFuzzer:
         self._search_bounds = None
         
         # Setup output directory
-        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        self.output_dir = (self.project_root / "output" / 
-                          f"fuzzing_{route_file}_{route_id}_{search_method}_{timestamp}")
+        if output_directory:
+            self.output_dir = Path(output_directory)
+            if not self.output_dir.is_absolute():
+                self.output_dir = self.project_root / self.output_dir
+        else:
+            timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+            self.output_dir = (self.project_root / "output" /
+                              f"fuzzing_{route_file}_{route_id}_{search_method}_{timestamp}")
         self.output_dir.mkdir(parents=True, exist_ok=True)
         
         # Data collection for experiment results
@@ -678,8 +737,8 @@ class ScenarioFuzzer:
         """
         self.current_iteration += 1
         
-        # Update population tracking for PSO/GA
-        if self.search_method in ['pso', 'ga']:
+        # Update population tracking for population-based methods
+        if self.search_method in POPULATION_SEARCH_METHODS:
             self.current_population_index += 1
             if self.current_population_index > self.population_size:
                 # End previous iteration
@@ -705,9 +764,9 @@ class ScenarioFuzzer:
         # Update XML with new parameters
         self._update_scenario_xml(parameters)
         
-        # Log current parameters with enhanced info for PSO/GA
+        # Log current parameters with enhanced info for population methods
         param_dict = dict(zip(self._param_names, parameters))
-        if self.search_method in ['pso', 'ga']:
+        if self.search_method in POPULATION_SEARCH_METHODS:
             self.logger.info(f"Testing scenario {self.current_population_index}/{self.population_size} in iteration {self.current_optimization_iteration}: {param_dict}")
         else:
             self.logger.info(f"Iteration {self.current_iteration}: Testing parameters {param_dict}")
@@ -732,6 +791,7 @@ class ScenarioFuzzer:
         result = self.process_epoch_result(self.current_iteration)
         result["simulation_exit_code"] = run_status
         result["valid_result"] = self._is_valid_simulation_result(result, run_status)
+        result["reward_config"] = getattr(self, "reward_config", {})
         if not result["valid_result"]:
             result["invalid_reason"] = self._invalid_result_reason(result, run_status)
             self.logger.warning(f"Invalid simulation result: {result['invalid_reason']}")
@@ -781,7 +841,7 @@ class ScenarioFuzzer:
         self.search_history_data['methods'].append(self.current_search_method)
         
         # For random search, end iteration immediately
-        if self.search_method == 'random':
+        if self.search_method not in POPULATION_SEARCH_METHODS:
             self.progress_logger.end_iteration(self.current_optimization_iteration)
         
         return reward
@@ -890,6 +950,57 @@ class ScenarioFuzzer:
             self.logger.error(f"Error saving search results: {e}")
 
     # Search method implementations
+    def _bounds_arrays(self) -> Tuple[np.ndarray, np.ndarray]:
+        if not self._search_bounds:
+            raise ValueError("No search bounds available for optimization")
+        lb = np.array([bound[0] for bound in self._search_bounds], dtype=float)
+        ub = np.array([bound[1] for bound in self._search_bounds], dtype=float)
+        return lb, ub
+
+    def _sample_uniform_parameters(self) -> np.ndarray:
+        lb, ub = self._bounds_arrays()
+        return np.random.uniform(lb, ub)
+
+    def _clip_parameters(self, parameters: np.ndarray) -> np.ndarray:
+        lb, ub = self._bounds_arrays()
+        return np.clip(parameters, lb, ub)
+
+    def _rbf_surrogate_predict(
+        self,
+        train_x: np.ndarray,
+        train_y: np.ndarray,
+        candidates: np.ndarray,
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        """Small Gaussian-process-style RBF surrogate for dependency-free BO."""
+        if len(train_x) < 2:
+            mean = np.full(len(candidates), float(np.mean(train_y)))
+            std = np.full(len(candidates), float(np.std(train_y) + 1.0))
+            return mean, std
+
+        x_scale = np.maximum(np.std(train_x, axis=0), 1e-6)
+        x_train = train_x / x_scale
+        x_candidates = candidates / x_scale
+        y_mean = float(np.mean(train_y))
+        y_centered = train_y - y_mean
+
+        diff = x_train[:, None, :] - x_train[None, :, :]
+        kernel = np.exp(-0.5 * np.sum(diff * diff, axis=2))
+        kernel += np.eye(len(train_x)) * 1e-6
+
+        candidate_diff = x_train[:, None, :] - x_candidates[None, :, :]
+        cross_kernel = np.exp(-0.5 * np.sum(candidate_diff * candidate_diff, axis=2))
+
+        try:
+            alpha = np.linalg.solve(kernel, y_centered)
+            solved_cross = np.linalg.solve(kernel, cross_kernel)
+        except np.linalg.LinAlgError:
+            alpha = np.linalg.lstsq(kernel, y_centered, rcond=None)[0]
+            solved_cross = np.linalg.lstsq(kernel, cross_kernel, rcond=None)[0]
+
+        mean = y_mean + cross_kernel.T @ alpha
+        variance = np.maximum(1.0 - np.sum(cross_kernel * solved_cross, axis=0), 1e-9)
+        return mean, np.sqrt(variance)
+
     @SearchMethodRegistry.register('random')
     @search_method_decorator('random')
     def search_random(self, iterations: Optional[int] = None) -> Tuple[List[float], float]:
@@ -1090,6 +1201,203 @@ class ScenarioFuzzer:
             self.progress_logger.end_iteration(self.current_optimization_iteration)
         
         return best_x.tolist(), float(best_y)
+
+    @SearchMethodRegistry.register('de')
+    @search_method_decorator('de')
+    def search_de(
+        self,
+        iterations: Optional[int] = None,
+        pop_size: Optional[int] = None,
+        mutation: Optional[float] = None,
+        recombination: Optional[float] = None,
+    ) -> Tuple[List[float], float]:
+        """Differential Evolution with exactly iterations * pop_size evaluations."""
+        if iterations is None:
+            iterations = self.num_iterations
+        if pop_size is None:
+            pop_size = self.de_pop_size
+        if mutation is None:
+            mutation = self.de_mutation
+        if recombination is None:
+            recombination = self.de_recombination
+        if pop_size < 4:
+            raise ValueError("Differential Evolution population size must be at least 4")
+
+        lb, ub = self._bounds_arrays()
+        n_dim = len(lb)
+        self.logger.info(
+            f"Starting Differential Evolution with {iterations} generations, population size {pop_size}"
+        )
+        self.logger.info(f"DE parameters: mutation={mutation}, recombination={recombination}")
+
+        self.progress_logger.start_experiment(iterations)
+        self.population_size = pop_size
+        self.current_optimization_iteration = 1
+        self.current_population_index = 0
+        self.progress_logger.start_iteration(1)
+
+        population = np.random.uniform(lb, ub, size=(pop_size, n_dim))
+        scores = np.full(pop_size, np.inf)
+
+        for generation in range(iterations):
+            if self.should_exit:
+                self.logger.info("Differential Evolution terminated by user")
+                break
+
+            for index in range(pop_size):
+                if self.should_exit:
+                    break
+
+                if generation == 0:
+                    candidate = population[index]
+                else:
+                    choices = [i for i in range(pop_size) if i != index]
+                    a_idx, b_idx, c_idx = np.random.choice(choices, size=3, replace=False)
+                    mutant = population[a_idx] + mutation * (population[b_idx] - population[c_idx])
+                    mutant = np.clip(mutant, lb, ub)
+                    crossover_mask = np.random.rand(n_dim) < recombination
+                    crossover_mask[np.random.randint(0, n_dim)] = True
+                    candidate = np.where(crossover_mask, mutant, population[index])
+
+                reward = self._evaluate_scenario(candidate.tolist())
+                if reward < scores[index]:
+                    population[index] = candidate
+                    scores[index] = reward
+
+                if reward == 0.0:
+                    self.logger.info("Collision found! Terminating search early.")
+                    self.should_exit = True
+                    break
+
+        if self.current_optimization_iteration > 0:
+            self.progress_logger.end_iteration(self.current_optimization_iteration)
+        if self.best_solution is None:
+            raise ValueError("No valid solution found during Differential Evolution")
+        return list(self.best_solution), float(self.best_reward)
+
+    @SearchMethodRegistry.register('sa')
+    @search_method_decorator('sa')
+    def search_sa(
+        self,
+        iterations: Optional[int] = None,
+        initial_temperature: Optional[float] = None,
+        cooling_rate: Optional[float] = None,
+        step_scale: Optional[float] = None,
+    ) -> Tuple[List[float], float]:
+        """Simulated Annealing with one scenario evaluation per iteration."""
+        if iterations is None:
+            iterations = self.num_iterations
+        if initial_temperature is None:
+            initial_temperature = self.sa_initial_temperature
+        if cooling_rate is None:
+            cooling_rate = self.sa_cooling_rate
+        if step_scale is None:
+            step_scale = self.sa_step_scale
+
+        lb, ub = self._bounds_arrays()
+        span = np.maximum(ub - lb, 1e-9)
+        current = self._sample_uniform_parameters()
+        current_reward = None
+        temperature = float(initial_temperature)
+
+        self.logger.info(f"Starting Simulated Annealing with {iterations} iterations")
+        self.logger.info(
+            f"SA parameters: initial_temperature={initial_temperature}, cooling_rate={cooling_rate}, step_scale={step_scale}"
+        )
+        self.progress_logger.start_experiment(iterations)
+
+        for step in range(iterations):
+            if self.should_exit:
+                self.logger.info("Simulated Annealing terminated by user")
+                break
+
+            if step == 0 or current_reward is None:
+                candidate = current
+            else:
+                candidate = current + np.random.normal(0.0, span * step_scale)
+                candidate = np.clip(candidate, lb, ub)
+
+            reward = self._evaluate_scenario(candidate.tolist())
+            if current_reward is None or reward <= current_reward:
+                current = candidate
+                current_reward = reward
+            else:
+                accept_prob = math.exp(-(reward - current_reward) / max(temperature, 1e-9))
+                if random.random() < accept_prob:
+                    current = candidate
+                    current_reward = reward
+
+            temperature *= cooling_rate
+            if reward == 0.0:
+                self.logger.info("Collision found! Terminating search early.")
+                break
+
+        if self.best_solution is None:
+            raise ValueError("No valid solution found during Simulated Annealing")
+        return list(self.best_solution), float(self.best_reward)
+
+    @SearchMethodRegistry.register('bo')
+    @search_method_decorator('bo')
+    def search_bo(
+        self,
+        iterations: Optional[int] = None,
+        initial_samples: Optional[int] = None,
+        candidate_pool: Optional[int] = None,
+        exploration: Optional[float] = None,
+    ) -> Tuple[List[float], float]:
+        """Bayesian Optimization using a lightweight RBF surrogate and UCB acquisition."""
+        if iterations is None:
+            iterations = self.num_iterations
+        if initial_samples is None:
+            initial_samples = self.bo_initial_samples
+        if candidate_pool is None:
+            candidate_pool = self.bo_candidate_pool
+        if exploration is None:
+            exploration = self.bo_exploration
+
+        lb, ub = self._bounds_arrays()
+        self.logger.info(f"Starting Bayesian Optimization with {iterations} evaluations")
+        self.logger.info(
+            f"BO parameters: initial_samples={initial_samples}, candidate_pool={candidate_pool}, exploration={exploration}"
+        )
+        self.progress_logger.start_experiment(iterations)
+
+        observed_x: List[List[float]] = []
+        observed_y: List[float] = []
+        warmup = max(1, min(initial_samples, iterations))
+
+        for step in range(iterations):
+            if self.should_exit:
+                self.logger.info("Bayesian Optimization terminated by user")
+                break
+
+            if len(observed_x) < warmup:
+                candidate = self._sample_uniform_parameters()
+            else:
+                candidates = np.random.uniform(lb, ub, size=(candidate_pool, len(lb)))
+                mean, std = self._rbf_surrogate_predict(
+                    np.array(observed_x, dtype=float),
+                    np.array(observed_y, dtype=float),
+                    candidates,
+                )
+                acquisition = mean - float(exploration) * std
+                candidate = candidates[int(np.argmin(acquisition))]
+
+            reward = self._evaluate_scenario(candidate.tolist())
+            finite_reward = float(reward)
+            if math.isfinite(finite_reward):
+                observed_x.append(candidate.tolist())
+                observed_y.append(finite_reward)
+            else:
+                self.logger.warning("Skipping non-finite Bayesian Optimization observation: %s", reward)
+
+            if reward == 0.0:
+                self.logger.info("Collision found! Terminating search early.")
+                break
+
+        if self.best_solution is None:
+            raise ValueError("No valid solution found during Bayesian Optimization")
+        return list(self.best_solution), float(self.best_reward)
 
     def run_search(self) -> Tuple[List[float], float]:
         """
@@ -1296,6 +1604,12 @@ class ScenarioFuzzer:
         # Prepare environment
         env = os.environ.copy()
         env["CURRENT_RUN_NUMBER"] = str(run_num)
+        if getattr(self, "record_video", False):
+            frame_dir = self._prepare_video_frame_dir(run_num)
+            env["CAPCO_VIDEO_FRAME_DIR"] = str(frame_dir)
+            env["CAPCO_VIDEO_SENSOR_ID"] = self._video_sensor_id()
+            env["CAPCO_VIDEO_FRAME_STRIDE"] = str(self.video_frame_stride)
+            env["CAPCO_VIDEO_MAX_FRAMES"] = str(max(1, self.timeout_seconds * self.video_fps))
         
         # Prepare command based on agent type
         if self.agent == "apollo":
@@ -1349,6 +1663,127 @@ class ScenarioFuzzer:
                 self._restart_apollo_container()
             
             return 1
+
+    def _video_sensor_id(self) -> str:
+        return "rgb-6-osg" if self.agent == "apollo" else "Left"
+
+    def _prepare_video_frame_dir(self, run_num: int) -> Path:
+        frame_dir = self.output_dir / "video_frames" / f"run_{run_num:04d}"
+        if frame_dir.exists():
+            shutil.rmtree(frame_dir, ignore_errors=True)
+        frame_dir.mkdir(parents=True, exist_ok=True)
+        return frame_dir
+
+    def _create_simulation_video(self) -> Optional[Path]:
+        if not getattr(self, "record_video", False):
+            return None
+
+        frames_root = self.output_dir / "video_frames"
+        if not frames_root.exists():
+            self.logger.info("No video frames captured; skipping simulation video generation.")
+            return None
+
+        frames = sorted(
+            path for path in frames_root.glob("run_*/frame_*.png")
+            if path.is_file()
+        )
+        if not frames:
+            self.logger.info("No video frames captured; skipping simulation video generation.")
+            if not self._preserve_video_frames_on_failure():
+                shutil.rmtree(frames_root, ignore_errors=True)
+            return None
+
+        ffmpeg_path = shutil.which("ffmpeg")
+        if not ffmpeg_path:
+            self.logger.warning("ffmpeg is not available; simulation video will not be generated.")
+            if not self._preserve_video_frames_on_failure():
+                shutil.rmtree(frames_root, ignore_errors=True)
+            return None
+
+        videos_dir = self.output_dir / "videos"
+        videos_dir.mkdir(parents=True, exist_ok=True)
+        encoded_any = False
+
+        for run_dir in sorted(path for path in frames_root.glob("run_*") if path.is_dir()):
+            run_frames = sorted(path for path in run_dir.glob("frame_*.png") if path.is_file())
+            if not run_frames:
+                continue
+            output_path = videos_dir / f"{run_dir.name}.mp4"
+            if self._encode_video_from_frames(ffmpeg_path, run_frames, output_path, run_dir / "_encode"):
+                encoded_any = True
+
+        combined_output = self.output_dir / "simulation.mp4"
+        combined_ok = self._encode_video_from_frames(
+            ffmpeg_path,
+            frames,
+            combined_output,
+            frames_root / "_encode_combined",
+        )
+
+        if not combined_ok and not encoded_any:
+            if not self._preserve_video_frames_on_failure():
+                shutil.rmtree(frames_root, ignore_errors=True)
+            return None
+
+        shutil.rmtree(frames_root, ignore_errors=True)
+        return combined_output if combined_ok else None
+
+    def _encode_video_from_frames(
+        self,
+        ffmpeg_path: str,
+        frames: List[Path],
+        output_path: Path,
+        staging_dir: Path,
+    ) -> bool:
+        if staging_dir.exists():
+            shutil.rmtree(staging_dir, ignore_errors=True)
+        staging_dir.mkdir(parents=True, exist_ok=True)
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_output_path = output_path.with_name(f"{output_path.stem}.tmp{output_path.suffix}")
+
+        try:
+            for index, frame in enumerate(frames):
+                link_path = staging_dir / f"frame_{index:06d}.png"
+                try:
+                    os.symlink(frame.resolve(), link_path)
+                except OSError:
+                    shutil.copy2(frame, link_path)
+
+            cmd = [
+                ffmpeg_path,
+                "-y",
+                "-hide_banner",
+                "-loglevel", "error",
+                "-framerate", str(self.video_fps),
+                "-i", str(staging_dir / "frame_%06d.png"),
+                "-an",
+                "-c:v", "libx264",
+                "-pix_fmt", "yuv420p",
+                "-movflags", "+faststart",
+                str(tmp_output_path),
+            ]
+            result = subprocess.run(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                check=False,
+            )
+            if result.returncode != 0:
+                self.logger.warning("ffmpeg failed to create simulation video %s: %s", output_path, result.stderr.strip())
+                if tmp_output_path.exists():
+                    tmp_output_path.unlink()
+                return False
+
+            tmp_output_path.replace(output_path)
+            self.logger.info(f"Simulation video saved to: {output_path}")
+            return True
+        finally:
+            if staging_dir.exists():
+                shutil.rmtree(staging_dir, ignore_errors=True)
+
+    def _preserve_video_frames_on_failure(self) -> bool:
+        return os.environ.get("CAPCO_PRESERVE_VIDEO_FRAMES_ON_FAILURE", "").lower() in {"1", "true", "yes"}
 
     def _empty_epoch_result(self, run_num: int) -> Dict:
         """Return an invalid result shape with consistent keys."""
@@ -1598,7 +2033,7 @@ class ScenarioFuzzer:
                 writer.writeheader()
                 
                 for result in self.experiment_results:
-                    writer.writerow(result)
+                    writer.writerow({key: result.get(key) for key in fieldnames})
             
             self.logger.info(f"Experiment results saved to: {csv_file}")
             
@@ -1725,7 +2160,7 @@ Examples:
     
     parser.add_argument("route_id", type=str, help="ID of the route to fuzz")
     parser.add_argument("--method", type=str, default="random", 
-                       choices=['random', 'pso', 'ga'],
+                       choices=['random', 'pso', 'ga', 'de', 'sa', 'bo'],
                        help="Search method to use (default: random)")
     parser.add_argument("--iterations", type=int, default=10,
                        help="Number of iterations/generations (default: 10)")
@@ -1741,9 +2176,21 @@ Examples:
                        help="Number of runs before restarting Carla (default: 5)")
     parser.add_argument("--reward-function", type=str, default="ttc",
                        help="Reward function to use for optimization. "
-                            "Available: collision, distance, safety_margin, ttc, ttc_div_dist, weighted_multi (default: ttc)")
+                            "Available: collision, distance, safety_margin, ttc, ttc_div_dist, weighted_multi, custom (default: ttc)")
+    parser.add_argument("--reward-config-json", type=str, default=None,
+                       help="JSON object with reward-function numeric parameters.")
+    parser.add_argument("--custom-reward-formula", type=str, default=None,
+                       help="Arithmetic formula used when --reward-function custom is selected.")
     parser.add_argument("--agent", type=str, default="ba", choices=['ba', 'apollo'],
                        help="Agent type to use: 'ba' for Behavior Agent, 'apollo' for Apollo (default: ba)")
+    parser.add_argument("--output-dir", type=str, default=None,
+                       help="Optional output directory. Defaults to output/fuzzing_<route>_<id>_<method>_<timestamp>.")
+    parser.add_argument("--no-video", action="store_true",
+                       help="Disable per-experiment simulation.mp4 capture.")
+    parser.add_argument("--video-frame-stride", type=int, default=5,
+                       help="Capture one video frame per N CARLA camera frames (default: 5).")
+    parser.add_argument("--video-fps", type=int, default=10,
+                       help="Frame rate for generated simulation.mp4 (default: 10).")
     
     # PSO parameters
     parser.add_argument("--pso-pop-size", type=int, default=20,
@@ -1760,6 +2207,30 @@ Examples:
                        help="GA population size (default: 50)")
     parser.add_argument("--ga-prob-mut", type=float, default=0.1,
                        help="GA mutation probability (default: 0.1)")
+
+    # Differential Evolution parameters
+    parser.add_argument("--de-pop-size", type=int, default=20,
+                       help="Differential Evolution population size (default: 20)")
+    parser.add_argument("--de-mutation", type=float, default=0.8,
+                       help="Differential Evolution mutation factor (default: 0.8)")
+    parser.add_argument("--de-recombination", type=float, default=0.7,
+                       help="Differential Evolution crossover rate (default: 0.7)")
+
+    # Simulated Annealing parameters
+    parser.add_argument("--sa-initial-temperature", type=float, default=5.0,
+                       help="Simulated Annealing initial temperature (default: 5.0)")
+    parser.add_argument("--sa-cooling-rate", type=float, default=0.85,
+                       help="Simulated Annealing geometric cooling rate (default: 0.85)")
+    parser.add_argument("--sa-step-scale", type=float, default=0.2,
+                       help="Simulated Annealing proposal step scale (default: 0.2)")
+
+    # Bayesian Optimization parameters
+    parser.add_argument("--bo-initial-samples", type=int, default=3,
+                       help="Bayesian Optimization random warm-up evaluations (default: 3)")
+    parser.add_argument("--bo-candidate-pool", type=int, default=64,
+                       help="Bayesian Optimization candidate pool size (default: 64)")
+    parser.add_argument("--bo-exploration", type=float, default=1.0,
+                       help="Bayesian Optimization exploration weight (default: 1.0)")
     
     args = parser.parse_args()
     
@@ -1778,12 +2249,26 @@ Examples:
         print("Install with: pip install scikit-opt")
         sys.exit(1)
     
+    reward_config = {}
+    if args.reward_config_json:
+        try:
+            parsed_reward_config = json.loads(args.reward_config_json)
+            if not isinstance(parsed_reward_config, dict):
+                raise ValueError("reward config must be a JSON object")
+            reward_config = parsed_reward_config
+        except ValueError as e:
+            print(f"Error: invalid --reward-config-json: {e}")
+            sys.exit(1)
+
     # Validate reward function
     try:
-        RewardRegistry.get_function(args.reward_function)
-    except ValueError:
-        available_functions = RewardRegistry.list_functions()
-        print(f"Error: Unknown reward function '{args.reward_function}'")
+        if args.reward_function == "custom":
+            validate_custom_reward_formula(args.custom_reward_formula or "")
+        else:
+            RewardRegistry.get_function(args.reward_function)
+    except ValueError as e:
+        available_functions = RewardRegistry.list_functions() + ["custom"]
+        print(f"Error: {e}")
         print(f"Available reward functions: {available_functions}")
         sys.exit(1)
     
@@ -1799,6 +2284,10 @@ Examples:
         restart_gap=args.restart_gap,
         reward_function=args.reward_function,
         agent=args.agent,
+        output_directory=args.output_dir,
+        record_video=not args.no_video,
+        video_frame_stride=args.video_frame_stride,
+        video_fps=args.video_fps,
         # PSO parameters
         pso_pop_size=getattr(args, 'pso_pop_size', 20),
         pso_w=getattr(args, 'pso_w', 0.8),
@@ -1806,7 +2295,21 @@ Examples:
         pso_c2=getattr(args, 'pso_c2', 0.5),
         # GA parameters
         ga_pop_size=getattr(args, 'ga_pop_size', 50),
-        ga_prob_mut=getattr(args, 'ga_prob_mut', 0.1)
+        ga_prob_mut=getattr(args, 'ga_prob_mut', 0.1),
+        # DE parameters
+        de_pop_size=getattr(args, 'de_pop_size', 20),
+        de_mutation=getattr(args, 'de_mutation', 0.8),
+        de_recombination=getattr(args, 'de_recombination', 0.7),
+        # SA parameters
+        sa_initial_temperature=getattr(args, 'sa_initial_temperature', 5.0),
+        sa_cooling_rate=getattr(args, 'sa_cooling_rate', 0.85),
+        sa_step_scale=getattr(args, 'sa_step_scale', 0.2),
+        # BO parameters
+        bo_initial_samples=getattr(args, 'bo_initial_samples', 3),
+        bo_candidate_pool=getattr(args, 'bo_candidate_pool', 64),
+        bo_exploration=getattr(args, 'bo_exploration', 1.0),
+        reward_config=reward_config,
+        custom_reward_formula=args.custom_reward_formula,
     )
     
     try:

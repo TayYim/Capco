@@ -13,6 +13,7 @@ import {
 import { motion, AnimatePresence } from 'framer-motion'
 import { useQuery } from '@tanstack/react-query'
 import { apiClient } from '../../services/api'
+import { formatDurationSeconds } from '../../utils/timeFormat'
 import clsx from 'clsx'
 
 interface LayoutProps {
@@ -29,6 +30,7 @@ const navigation = [
 export function Layout({ children }: LayoutProps) {
   const [sidebarOpen, setSidebarOpen] = useState(false)
   const location = useLocation()
+  const isExperimentDetail = /^\/experiment\/[^/]+\/?$/.test(location.pathname)
 
   // Fetch system health status
   const { data: healthData } = useQuery({
@@ -156,13 +158,17 @@ export function Layout({ children }: LayoutProps) {
         <div className="mt-5 flex-grow flex flex-col">
           <nav className="flex-1 px-2 space-y-1">
             {navigation.map((item) => {
-              const isActive = location.pathname === item.href ||
-                (item.href !== '/' && location.pathname.startsWith(item.href))
+              const isActive = item.href === '/'
+                ? location.pathname === '/'
+                : item.href === '/experiment'
+                  ? location.pathname === '/experiment'
+                  : location.pathname === item.href || location.pathname.startsWith(`${item.href}/`)
 
               return (
                 <Link
                   key={item.name}
                   to={item.href}
+                  aria-current={isActive ? 'page' : undefined}
                   className={clsx(
                     isActive
                       ? 'bg-indigo-100 border-indigo-500 text-indigo-700 dark:bg-indigo-900 dark:text-indigo-100'
@@ -182,6 +188,17 @@ export function Layout({ children }: LayoutProps) {
                 </Link>
               )
             })}
+
+            {isExperimentDetail && (
+              <Link
+                to={`${location.pathname}${location.search}`}
+                aria-current="page"
+                className="group flex items-center px-2 py-2 text-sm font-medium border-l-4 bg-indigo-100 border-indigo-500 text-indigo-700 dark:bg-indigo-900 dark:text-indigo-100 transition-colors duration-200"
+              >
+                <ChartBarIcon className="mr-3 flex-shrink-0 h-6 w-6 text-indigo-500 dark:text-indigo-300" />
+                Experiment Details
+              </Link>
+            )}
           </nav>
 
           {/* System info at bottom */}
@@ -192,7 +209,7 @@ export function Layout({ children }: LayoutProps) {
                 {systemInfo.carla_version && (
                   <div>CARLA: {systemInfo.carla_version}</div>
                 )}
-                <div>Uptime: {Math.round(systemInfo.uptime / 3600)}h</div>
+                <div>Uptime: {formatDurationSeconds(systemInfo.uptime)}</div>
               </div>
             </div>
           )}

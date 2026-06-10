@@ -8,7 +8,6 @@ import {
   PlayIcon,
   StopIcon,
   ArrowDownTrayIcon,
-  ChartBarIcon,
   InformationCircleIcon,
   BeakerIcon,
   TrashIcon,
@@ -17,12 +16,13 @@ import {
 import { motion } from 'framer-motion'
 import toast from 'react-hot-toast'
 import { apiClient } from '../services/api'
-import type { ExperimentConfig, ExperimentData } from '../types'
+import type { ExperimentConfig, ExperimentData, RewardFunctionConfig, SearchMethodConfig } from '../types'
 import { AGENT_OPTIONS } from '../types/experiment'
 import { LogViewer } from '../components/common/LogViewer'
 import { RewardChart } from '../components/common/RewardChart'
+import { ExperimentVideoPanel } from '../components/common/ExperimentVideoPanel'
 import { generateExperimentName } from '../utils/nameGenerator'
-import { getPrimaryProgress, getSecondaryProgress, getPollingInterval } from '../utils/progressUtils'
+import { formatProgressPercentage, getPrimaryProgress, getProgressPercentageValue, getSecondaryProgress, getPollingInterval } from '../utils/progressUtils'
 import clsx from 'clsx'
 
 // Form validation schema
@@ -30,13 +30,13 @@ const experimentSchema = z.object({
   name: z.string().min(2, 'Name must be at least 2 characters').max(100, 'Name must be less than 100 characters'),
   route_id: z.string().min(1, 'Route ID is required'),
   route_file: z.string().min(1, 'Route file is required'),
-  search_method: z.enum(['random', 'pso', 'ga']),
+  search_method: z.enum(['random', 'pso', 'ga', 'de', 'sa', 'bo']),
   agent: z.enum(['ba', 'apollo']),
   num_iterations: z.number().min(1).max(10000),
   timeout_seconds: z.number().min(30).max(3600),
   headless: z.boolean(),
   random_seed: z.number().min(0),
-  reward_function: z.enum(['collision', 'distance', 'safety_margin', 'ttc', 'ttc_div_dist', 'weighted_multi']),
+  reward_function: z.enum(['collision', 'distance', 'safety_margin', 'ttc', 'ttc_div_dist', 'weighted_multi', 'custom']),
   // PSO parameters
   pso_pop_size: z.number().min(1).max(1000).optional(),
   pso_w: z.number().min(0).max(2).optional(),
@@ -45,9 +45,44 @@ const experimentSchema = z.object({
   // GA parameters
   ga_pop_size: z.number().min(1).max(1000).optional(),
   ga_prob_mut: z.number().min(0).max(1).optional(),
+  // DE parameters
+  de_pop_size: z.number().min(4).max(1000).optional(),
+  de_mutation: z.number().min(0).max(2).optional(),
+  de_recombination: z.number().min(0).max(1).optional(),
+  // SA parameters
+  sa_initial_temperature: z.number().min(0.01).max(10000).optional(),
+  sa_cooling_rate: z.number().min(0.01).max(0.99).optional(),
+  sa_step_scale: z.number().min(0.01).max(1).optional(),
+  // BO parameters
+  bo_initial_samples: z.number().min(1).max(1000).optional(),
+  bo_candidate_pool: z.number().min(4).max(10000).optional(),
+  bo_exploration: z.number().min(0).max(100).optional(),
+  reward_ttc_weight: z.number().min(0).max(5).optional(),
+  reward_distance_weight: z.number().min(0).max(5).optional(),
+  reward_velocity_weight: z.number().min(0).max(5).optional(),
+  custom_reward_formula: z.string().max(500).optional(),
 })
 
 type ExperimentFormData = z.infer<typeof experimentSchema>
+
+const FALLBACK_SEARCH_OPTIONS: SearchMethodConfig[] = [
+  { name: 'random', label: 'Random Search', description: 'Random baseline', default_parameters: {}, parameter_ranges: {}, is_available: true },
+  { name: 'de', label: 'Differential Evolution', description: 'Population global search', default_parameters: { pop_size: 20, mutation: 0.8, recombination: 0.7 }, parameter_ranges: {}, is_available: true },
+  { name: 'sa', label: 'Simulated Annealing', description: 'Cooling schedule search', default_parameters: { initial_temperature: 5, cooling_rate: 0.85, step_scale: 0.2 }, parameter_ranges: {}, is_available: true },
+  { name: 'bo', label: 'Bayesian Optimization', description: 'Surrogate-guided search', default_parameters: { initial_samples: 3, candidate_pool: 64, exploration: 1 }, parameter_ranges: {}, is_available: true },
+  { name: 'pso', label: 'Particle Swarm Optimization', description: 'Particle swarm search', default_parameters: { pop_size: 20 }, parameter_ranges: {}, is_available: true },
+  { name: 'ga', label: 'Genetic Algorithm', description: 'Population genetic search', default_parameters: { pop_size: 30, prob_mut: 0.1 }, parameter_ranges: {}, is_available: true },
+]
+
+const FALLBACK_REWARD_OPTIONS: RewardFunctionConfig[] = [
+  { name: 'collision', description: 'Binary collision detection', parameters: {}, parameter_ranges: {}, variables: ['collision_flag'], is_default: false, is_active: true },
+  { name: 'distance', description: 'Distance-based reward', parameters: {}, parameter_ranges: {}, variables: ['distance'], is_default: false, is_active: true },
+  { name: 'safety_margin', description: 'Safety margin reward', parameters: {}, parameter_ranges: {}, variables: ['min_ttc', 'distance'], is_default: false, is_active: true },
+  { name: 'ttc', description: 'Time-to-collision reward', parameters: {}, parameter_ranges: {}, variables: ['min_ttc'], is_default: true, is_active: true },
+  { name: 'ttc_div_dist', description: 'TTC divided by distance', parameters: {}, parameter_ranges: {}, variables: ['min_ttc', 'distance'], is_default: false, is_active: true },
+  { name: 'weighted_multi', description: 'Weighted multi-objective reward', parameters: {}, parameter_ranges: {}, variables: ['min_ttc', 'distance', 'ego_velocity'], is_default: false, is_active: true },
+  { name: 'custom', description: 'User-defined formula', parameters: {}, parameter_ranges: {}, variables: ['collision_flag', 'min_ttc', 'distance', 'ego_velocity'], is_default: false, is_active: true },
+]
 
 export function ExperimentPage() {
   const { id } = useParams<{ id: string }>()
@@ -62,6 +97,7 @@ export function ExperimentPage() {
   const isEditing = Boolean(id)
   const isCreating = !id
   const isEditingConfig = isCreating || isEditMode
+  const showConfigurationForm = isCreating || isEditMode
 
   // Fetch existing experiment if editing
   const { data: experiment, isLoading: experimentLoading } = useQuery({
@@ -90,6 +126,11 @@ export function ExperimentPage() {
     enabled: Boolean(selectedRoute),
   })
 
+  const { data: systemInfo } = useQuery({
+    queryKey: ['system-info'],
+    queryFn: () => apiClient.getSystemInfo(),
+  })
+
   // Form setup
   const {
     register,
@@ -114,11 +155,28 @@ export function ExperimentPage() {
       pso_c2: 0.3,
       ga_pop_size: 30,
       ga_prob_mut: 0.1,
+      de_pop_size: 20,
+      de_mutation: 0.8,
+      de_recombination: 0.7,
+      sa_initial_temperature: 5,
+      sa_cooling_rate: 0.85,
+      sa_step_scale: 0.2,
+      bo_initial_samples: 3,
+      bo_candidate_pool: 64,
+      bo_exploration: 1,
+      reward_ttc_weight: 0.5,
+      reward_distance_weight: 0.3,
+      reward_velocity_weight: 0.2,
+      custom_reward_formula: 'min_ttc + distance * 0.1 - collision_flag * 10',
     }
   })
 
   const searchMethod = watch('search_method')
+  const rewardFunction = watch('reward_function')
   const routeFile = watch('route_file')
+  const searchOptions = systemInfo?.available_search_methods?.length ? systemInfo.available_search_methods : FALLBACK_SEARCH_OPTIONS
+  const rewardOptions = systemInfo?.available_reward_functions?.length ? systemInfo.available_reward_functions : FALLBACK_REWARD_OPTIONS
+  const selectedRewardConfig = rewardOptions.find((reward) => reward.name === rewardFunction)
 
   // Update selected route when route_file changes
   useEffect(() => {
@@ -148,6 +206,19 @@ export function ExperimentPage() {
       if (config.pso_c2) setValue('pso_c2', config.pso_c2)
       if (config.ga_pop_size) setValue('ga_pop_size', config.ga_pop_size)
       if (config.ga_prob_mut) setValue('ga_prob_mut', config.ga_prob_mut)
+      if (config.de_pop_size) setValue('de_pop_size', config.de_pop_size)
+      if (config.de_mutation) setValue('de_mutation', config.de_mutation)
+      if (config.de_recombination) setValue('de_recombination', config.de_recombination)
+      if (config.sa_initial_temperature) setValue('sa_initial_temperature', config.sa_initial_temperature)
+      if (config.sa_cooling_rate) setValue('sa_cooling_rate', config.sa_cooling_rate)
+      if (config.sa_step_scale) setValue('sa_step_scale', config.sa_step_scale)
+      if (config.bo_initial_samples) setValue('bo_initial_samples', config.bo_initial_samples)
+      if (config.bo_candidate_pool) setValue('bo_candidate_pool', config.bo_candidate_pool)
+      if (config.bo_exploration) setValue('bo_exploration', config.bo_exploration)
+      if (config.reward_config?.ttc_weight) setValue('reward_ttc_weight', config.reward_config.ttc_weight)
+      if (config.reward_config?.distance_weight) setValue('reward_distance_weight', config.reward_config.distance_weight)
+      if (config.reward_config?.velocity_weight) setValue('reward_velocity_weight', config.reward_config.velocity_weight)
+      if (config.custom_reward_formula) setValue('custom_reward_formula', config.custom_reward_formula)
 
       setSelectedRoute(config.route_file)
     }
@@ -271,6 +342,29 @@ export function ExperimentPage() {
     } else if (data.search_method === 'ga') {
       config.ga_pop_size = data.ga_pop_size
       config.ga_prob_mut = data.ga_prob_mut
+    } else if (data.search_method === 'de') {
+      config.de_pop_size = data.de_pop_size
+      config.de_mutation = data.de_mutation
+      config.de_recombination = data.de_recombination
+    } else if (data.search_method === 'sa') {
+      config.sa_initial_temperature = data.sa_initial_temperature
+      config.sa_cooling_rate = data.sa_cooling_rate
+      config.sa_step_scale = data.sa_step_scale
+    } else if (data.search_method === 'bo') {
+      config.bo_initial_samples = data.bo_initial_samples
+      config.bo_candidate_pool = data.bo_candidate_pool
+      config.bo_exploration = data.bo_exploration
+    }
+
+    if (data.reward_function === 'weighted_multi') {
+      config.reward_config = {
+        ttc_weight: data.reward_ttc_weight ?? 0.5,
+        distance_weight: data.reward_distance_weight ?? 0.3,
+        velocity_weight: data.reward_velocity_weight ?? 0.2,
+      }
+    }
+    if (data.reward_function === 'custom') {
+      config.custom_reward_formula = data.custom_reward_formula
     }
 
     createMutation.mutate({ config, startImmediately: false })
@@ -411,6 +505,7 @@ export function ExperimentPage() {
       )}
 
       {/* Main Content Grid */}
+      {showConfigurationForm ? (
       <div className="grid grid-cols-1 xl:grid-cols-3 gap-8">
         {/* Left Column - Configuration Form */}
         <div className="xl:col-span-2">
@@ -518,9 +613,11 @@ export function ExperimentPage() {
                         disabled={!isEditingConfig}
                         className="block w-full border-gray-300 dark:border-gray-600 rounded-lg shadow-sm focus:ring-indigo-500 focus:border-indigo-500 dark:bg-gray-700 dark:text-white disabled:bg-gray-100 dark:disabled:bg-gray-600 text-base py-3 px-4"
                       >
-                        <option value="random">Random</option>
-                        <option value="pso">Particle Swarm Optimization</option>
-                        <option value="ga">Genetic Algorithm</option>
+                        {searchOptions.map((method) => (
+                          <option key={method.name} value={method.name} disabled={!method.is_available}>
+                            {method.label || method.name.toUpperCase()}{method.is_available ? '' : ` (${method.requires_library || 'unavailable'})`}
+                          </option>
+                        ))}
                       </select>
                     </div>
 
@@ -583,12 +680,11 @@ export function ExperimentPage() {
                         disabled={!isEditingConfig}
                         className="block w-full border-gray-300 dark:border-gray-600 rounded-lg shadow-sm focus:ring-indigo-500 focus:border-indigo-500 dark:bg-gray-700 dark:text-white disabled:bg-gray-100 dark:disabled:bg-gray-600 text-base py-3 px-4"
                       >
-                        <option value="collision">Collision</option>
-                        <option value="distance">Distance</option>
-                        <option value="safety_margin">Safety Margin</option>
-                        <option value="ttc">Time to Collision</option>
-                        <option value="ttc_div_dist">TTC / Distance</option>
-                        <option value="weighted_multi">Weighted Multi</option>
+                        {rewardOptions.map((reward) => (
+                          <option key={reward.name} value={reward.name} disabled={!reward.is_active}>
+                            {reward.name.replace(/_/g, ' ').replace(/\b\w/g, (char) => char.toUpperCase())}
+                          </option>
+                        ))}
                       </select>
                     </div>
 
@@ -629,6 +725,25 @@ export function ExperimentPage() {
                   <GAParameters register={register} disabled={!isEditingConfig} />
                 )}
 
+                {searchMethod === 'de' && (
+                  <DEParameters register={register} disabled={!isEditingConfig} />
+                )}
+
+                {searchMethod === 'sa' && (
+                  <SAParameters register={register} disabled={!isEditingConfig} />
+                )}
+
+                {searchMethod === 'bo' && (
+                  <BOParameters register={register} disabled={!isEditingConfig} />
+                )}
+
+                <RewardDetailsPanel
+                  reward={selectedRewardConfig}
+                  rewardFunction={rewardFunction}
+                  register={register}
+                  disabled={!isEditingConfig}
+                />
+
                 {/* Submit button (for new experiments and edit mode) */}
                 {isEditingConfig && (
                   <div className="flex justify-end space-x-4 pt-6 border-t border-gray-200 dark:border-gray-700">
@@ -664,25 +779,25 @@ export function ExperimentPage() {
 
         {/* Right Column - Progress & Actions */}
         <div className="xl:col-span-1 space-y-6">
-          {/* Real-time Reward Chart (for experiments with data) */}
-          {isEditing && experiment && experiment.progress?.reward_history && experiment.progress.reward_history.length > 0 && (
-            <div className="bg-white dark:bg-gray-800 shadow-lg rounded-xl p-6">
-              <div className="flex items-center space-x-3 mb-4">
-                <div className="p-2 bg-green-100 dark:bg-green-900 rounded-lg">
-                  <ChartBarIcon className="h-5 w-5 text-green-600 dark:text-green-400" />
-                </div>
-                <h3 className="text-lg font-semibold text-gray-900 dark:text-white">
-                  Reward Progress
-                </h3>
-              </div>
-              <RewardChart
-                rewardHistory={experiment.progress.reward_history}
-                title=""
-                isRunning={experiment.status === 'running'}
-                height={300}
-                className=""
-              />
-            </div>
+          {isEditing && experiment && (
+            <ExperimentDataDiagram experiment={experiment} />
+          )}
+
+          {/* Real-time Reward Chart */}
+          {isEditing && experiment && (
+            <RewardChart
+              rewardHistory={experiment.progress?.reward_history || []}
+              title="Reward Progress"
+              isRunning={experiment.status === 'running'}
+              height={300}
+            />
+          )}
+
+          {isEditing && experiment && (
+            <ExperimentVideoPanel
+              experimentId={experiment.id}
+              experimentStatus={experiment.status}
+            />
           )}
 
           {/* Quick Actions (for new experiments) */}
@@ -718,9 +833,38 @@ export function ExperimentPage() {
           )}
         </div>
       </div>
+      ) : isEditing && experiment ? (
+        <div className="space-y-6">
+          <ExperimentConfigurationSummary experiment={experiment} />
+
+          <div className="grid grid-cols-1 2xl:grid-cols-5 gap-6">
+            <div className="2xl:col-span-3">
+              <LogViewer
+                experimentId={experiment.id}
+                isRunning={experiment.status === 'running'}
+                experimentStatus={experiment.status}
+              />
+            </div>
+
+            <div className="2xl:col-span-2 space-y-6">
+              <ExperimentDataDiagram experiment={experiment} />
+              <RewardChart
+                rewardHistory={experiment.progress?.reward_history || []}
+                title="Reward Progress"
+                isRunning={experiment.status === 'running'}
+                height={300}
+              />
+              <ExperimentVideoPanel
+                experimentId={experiment.id}
+                experimentStatus={experiment.status}
+              />
+            </div>
+          </div>
+        </div>
+      ) : null}
 
       {/* Real-time Logs (for existing experiments) */}
-      {isEditing && experiment && (
+      {showConfigurationForm && isEditing && experiment && (
         <LogViewer
           experimentId={experiment.id}
           isRunning={experiment.status === 'running'}
@@ -827,6 +971,313 @@ function GAParameters({ register, disabled }: any) {
   )
 }
 
+function DEParameters({ register, disabled }: any) {
+  return (
+    <div className="bg-cyan-50 dark:bg-cyan-900/20 p-4 rounded-lg">
+      <h4 className="text-sm font-medium text-gray-900 dark:text-white mb-3">
+        Differential Evolution Parameters
+      </h4>
+      <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+        <NumberField label="Population Size" name="de_pop_size" register={register} disabled={disabled} />
+        <NumberField label="Mutation Factor" name="de_mutation" step="0.1" register={register} disabled={disabled} />
+        <NumberField label="Recombination" name="de_recombination" step="0.05" register={register} disabled={disabled} />
+      </div>
+    </div>
+  )
+}
+
+function SAParameters({ register, disabled }: any) {
+  return (
+    <div className="bg-amber-50 dark:bg-amber-900/20 p-4 rounded-lg">
+      <h4 className="text-sm font-medium text-gray-900 dark:text-white mb-3">
+        Simulated Annealing Parameters
+      </h4>
+      <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+        <NumberField label="Initial Temperature" name="sa_initial_temperature" step="0.1" register={register} disabled={disabled} />
+        <NumberField label="Cooling Rate" name="sa_cooling_rate" step="0.01" register={register} disabled={disabled} />
+        <NumberField label="Step Scale" name="sa_step_scale" step="0.01" register={register} disabled={disabled} />
+      </div>
+    </div>
+  )
+}
+
+function BOParameters({ register, disabled }: any) {
+  return (
+    <div className="bg-violet-50 dark:bg-violet-900/20 p-4 rounded-lg">
+      <h4 className="text-sm font-medium text-gray-900 dark:text-white mb-3">
+        Bayesian Optimization Parameters
+      </h4>
+      <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+        <NumberField label="Initial Samples" name="bo_initial_samples" register={register} disabled={disabled} />
+        <NumberField label="Candidate Pool" name="bo_candidate_pool" register={register} disabled={disabled} />
+        <NumberField label="Exploration" name="bo_exploration" step="0.1" register={register} disabled={disabled} />
+      </div>
+    </div>
+  )
+}
+
+function NumberField({ label, name, step, register, disabled }: any) {
+  return (
+    <div>
+      <label className="block text-xs font-medium text-gray-700 dark:text-gray-300">
+        {label}
+      </label>
+      <input
+        type="number"
+        step={step}
+        {...register(name, { valueAsNumber: true })}
+        disabled={disabled}
+        className="mt-1 block w-full border-gray-300 dark:border-gray-600 rounded-md shadow-sm focus:ring-indigo-500 focus:border-indigo-500 text-sm dark:bg-gray-700 dark:text-white disabled:bg-gray-100 dark:disabled:bg-gray-600"
+      />
+    </div>
+  )
+}
+
+function RewardDetailsPanel({ reward, rewardFunction, register, disabled }: any) {
+  const variables = reward?.variables || ['collision_flag', 'min_ttc', 'distance', 'ego_velocity', 'npc_velocity']
+
+  return (
+    <div className="bg-slate-50 dark:bg-slate-700/40 p-4 rounded-lg">
+      <div className="flex items-start justify-between gap-4">
+        <div>
+          <h4 className="text-sm font-medium text-gray-900 dark:text-white">
+            Reward Calculation
+          </h4>
+          <p className="mt-1 text-sm text-gray-600 dark:text-gray-300">
+            {reward?.description || 'Reward metadata will load from the backend.'}
+          </p>
+        </div>
+      </div>
+
+      {(reward?.formula || reward?.pseudocode) && (
+        <div className="mt-4 grid grid-cols-1 lg:grid-cols-2 gap-4">
+          {reward?.formula && (
+            <div>
+              <div className="text-xs font-medium uppercase text-gray-500 dark:text-gray-400">Formula</div>
+              <code className="mt-1 block rounded-md bg-white px-3 py-2 text-xs text-gray-800 dark:bg-gray-800 dark:text-gray-100">
+                {reward.formula}
+              </code>
+            </div>
+          )}
+          {reward?.pseudocode && (
+            <div>
+              <div className="text-xs font-medium uppercase text-gray-500 dark:text-gray-400">Pseudocode</div>
+              <code className="mt-1 block rounded-md bg-white px-3 py-2 text-xs text-gray-800 dark:bg-gray-800 dark:text-gray-100">
+                {reward.pseudocode}
+              </code>
+            </div>
+          )}
+        </div>
+      )}
+
+      {rewardFunction === 'weighted_multi' && (
+        <div className="mt-4 grid grid-cols-1 md:grid-cols-3 gap-4">
+          <NumberField label="TTC Weight" name="reward_ttc_weight" step="0.1" register={register} disabled={disabled} />
+          <NumberField label="Distance Weight" name="reward_distance_weight" step="0.1" register={register} disabled={disabled} />
+          <NumberField label="Velocity Weight" name="reward_velocity_weight" step="0.1" register={register} disabled={disabled} />
+        </div>
+      )}
+
+      {rewardFunction === 'custom' && (
+        <div className="mt-4 space-y-4">
+          <div>
+            <label className="block text-xs font-medium text-gray-700 dark:text-gray-300">
+              Formula
+            </label>
+            <textarea
+              {...register('custom_reward_formula')}
+              disabled={disabled}
+              rows={4}
+              className="mt-1 block w-full rounded-md border-gray-300 text-sm shadow-sm focus:border-indigo-500 focus:ring-indigo-500 dark:border-gray-600 dark:bg-gray-700 dark:text-white disabled:bg-gray-100 dark:disabled:bg-gray-600"
+            />
+          </div>
+          <div>
+            <div className="text-xs font-medium uppercase text-gray-500 dark:text-gray-400">Available Variables</div>
+            <div className="mt-2 flex flex-wrap gap-2">
+              {variables.map((variable: string) => (
+                <span key={variable} className="rounded-md bg-white px-2 py-1 text-xs font-mono text-gray-700 dark:bg-gray-800 dark:text-gray-200">
+                  {variable}
+                </span>
+              ))}
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  )
+}
+
+function formatConfigLabel(value: string | undefined) {
+  if (!value) return '-'
+  return value.replace(/_/g, ' ').replace(/\b\w/g, (char) => char.toUpperCase())
+}
+
+function getAgentLabel(agent: string | undefined) {
+  if (agent === 'apollo') return 'Apollo'
+  if (agent === 'ba') return 'Behavior Agent'
+  return agent || '-'
+}
+
+function buildMethodDetailRows(config: ExperimentConfig) {
+  const rows: Array<{ label: string; value: string | number | undefined }> = []
+
+  if (config.search_method === 'pso') {
+    rows.push(
+      { label: 'Population size', value: config.pso_pop_size },
+      { label: 'Inertia weight', value: config.pso_w },
+      { label: 'Cognitive coefficient', value: config.pso_c1 },
+      { label: 'Social coefficient', value: config.pso_c2 },
+    )
+  } else if (config.search_method === 'ga') {
+    rows.push(
+      { label: 'Population size', value: config.ga_pop_size },
+      { label: 'Mutation probability', value: config.ga_prob_mut },
+    )
+  } else if (config.search_method === 'de') {
+    rows.push(
+      { label: 'Population size', value: config.de_pop_size },
+      { label: 'Mutation factor', value: config.de_mutation },
+      { label: 'Recombination', value: config.de_recombination },
+    )
+  } else if (config.search_method === 'sa') {
+    rows.push(
+      { label: 'Initial temperature', value: config.sa_initial_temperature },
+      { label: 'Cooling rate', value: config.sa_cooling_rate },
+      { label: 'Step scale', value: config.sa_step_scale },
+    )
+  } else if (config.search_method === 'bo') {
+    rows.push(
+      { label: 'Initial samples', value: config.bo_initial_samples },
+      { label: 'Candidate pool', value: config.bo_candidate_pool },
+      { label: 'Exploration', value: config.bo_exploration },
+    )
+  }
+
+  Object.entries(config.search_parameters || {}).forEach(([key, value]) => {
+    rows.push({ label: formatConfigLabel(key), value: String(value) })
+  })
+
+  return rows.filter((row) => row.value !== undefined && row.value !== null)
+}
+
+function ExperimentConfigurationSummary({ experiment }: { experiment: ExperimentData }) {
+  const [isExpanded, setIsExpanded] = useState(false)
+  const config = experiment.config
+  const importantRows = [
+    { label: 'Route', value: `${config.route_name || config.route_id} (${config.route_file})` },
+    { label: 'Search', value: formatConfigLabel(config.search_method) },
+    { label: 'Reward', value: formatConfigLabel(config.reward_function) },
+    { label: 'Agent', value: getAgentLabel(config.agent) },
+    { label: 'Iterations', value: config.num_iterations },
+    { label: 'Timeout', value: `${config.timeout_seconds}s` },
+  ]
+  const detailedRows = [
+    { label: 'Random seed', value: config.random_seed },
+    { label: 'Headless', value: config.headless ? 'Enabled' : 'Disabled' },
+    { label: 'Output directory', value: experiment.output_directory },
+    ...buildMethodDetailRows(config),
+    ...Object.entries(config.reward_config || {}).map(([key, value]) => ({
+      label: formatConfigLabel(key),
+      value,
+    })),
+    ...(config.custom_reward_formula
+      ? [{ label: 'Custom reward formula', value: config.custom_reward_formula }]
+      : []),
+  ].filter((row) => row.value !== undefined && row.value !== null)
+
+  return (
+    <div className="rounded-lg border border-gray-200 bg-white shadow-sm dark:border-gray-700 dark:bg-gray-800">
+      <div className="flex flex-col gap-4 px-5 py-4 lg:flex-row lg:items-center lg:justify-between">
+        <div>
+          <h3 className="text-sm font-semibold uppercase tracking-wide text-gray-500 dark:text-gray-400">
+            Configuration summary
+          </h3>
+          <p className="mt-1 text-sm text-gray-600 dark:text-gray-300">
+            Key submitted settings are kept here so monitoring stays in focus.
+          </p>
+        </div>
+        <button
+          type="button"
+          onClick={() => setIsExpanded((current) => !current)}
+          className="inline-flex items-center justify-center rounded-md border border-gray-300 bg-white px-3 py-2 text-sm font-medium text-gray-700 shadow-sm hover:bg-gray-50 focus:outline-none focus:ring-2 focus:ring-indigo-500 dark:border-gray-600 dark:bg-gray-700 dark:text-gray-200 dark:hover:bg-gray-600"
+        >
+          {isExpanded ? 'Hide full configuration' : 'Show full configuration'}
+        </button>
+      </div>
+
+      <div className="grid grid-cols-2 gap-px border-t border-gray-200 bg-gray-200 dark:border-gray-700 dark:bg-gray-700 md:grid-cols-3 lg:grid-cols-6">
+        {importantRows.map((row) => (
+          <div key={row.label} className="bg-white px-4 py-3 dark:bg-gray-800">
+            <div className="text-xs font-medium uppercase text-gray-500 dark:text-gray-400">{row.label}</div>
+            <div className="mt-1 truncate text-sm font-semibold text-gray-900 dark:text-white" title={String(row.value)}>
+              {row.value}
+            </div>
+          </div>
+        ))}
+      </div>
+
+      {isExpanded && (
+        <div className="border-t border-gray-200 px-5 py-4 dark:border-gray-700">
+          <div className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3">
+            {detailedRows.map((row) => (
+              <div key={row.label} className="rounded-md bg-gray-50 px-3 py-2 dark:bg-gray-700/50">
+                <div className="text-xs font-medium uppercase text-gray-500 dark:text-gray-400">{row.label}</div>
+                <div className="mt-1 break-words text-sm text-gray-900 dark:text-white">{String(row.value)}</div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+    </div>
+  )
+}
+
+function ExperimentDataDiagram({ experiment }: { experiment: ExperimentData }) {
+  const progress = experiment.progress
+  const steps = [
+    {
+      label: 'Iterations',
+      current: progress?.current_iteration ?? 0,
+      total: progress?.total_iterations ?? experiment.config.num_iterations,
+    },
+    {
+      label: 'Scenarios',
+      current: progress?.scenarios_executed ?? 0,
+      total: progress?.total_scenarios ?? experiment.config.num_iterations,
+    },
+    {
+      label: 'Rewards',
+      current: progress?.reward_history?.length ?? 0,
+      total: progress?.total_scenarios ?? experiment.config.num_iterations,
+    },
+  ]
+
+  return (
+    <div className="bg-white dark:bg-gray-800 rounded-lg border border-gray-200 dark:border-gray-700 p-5">
+      <h3 className="text-sm font-semibold text-gray-900 dark:text-white">Experiment Data</h3>
+      <div className="mt-4 space-y-3">
+        {steps.map((step, index) => {
+          const percentage = step.total > 0 ? Math.min(100, (step.current / step.total) * 100) : 0
+          return (
+            <div key={step.label} className="relative">
+              <div className="flex items-center justify-between text-xs">
+                <span className="font-medium text-gray-700 dark:text-gray-300">{step.label}</span>
+                <span className="text-gray-500 dark:text-gray-400">{step.current}/{step.total}</span>
+              </div>
+              <div className="mt-1 h-2 rounded-full bg-gray-200 dark:bg-gray-700">
+                <div className="h-2 rounded-full bg-indigo-600" style={{ width: `${percentage}%` }} />
+              </div>
+              {index < steps.length - 1 && (
+                <div className="ml-2 h-3 w-px bg-gray-200 dark:bg-gray-700" />
+              )}
+            </div>
+          )
+        })}
+      </div>
+    </div>
+  )
+}
+
 // Component for enhanced progress display
 function EnhancedProgressDisplay({ experiment }: { experiment: ExperimentData }) {
   const primaryProgress = getPrimaryProgress(experiment)
@@ -838,11 +1289,23 @@ function EnhancedProgressDisplay({ experiment }: { experiment: ExperimentData })
       <div>
         <div className="flex justify-between text-sm">
           <span className="text-gray-500 dark:text-gray-400">{primaryProgress.label}</span>
-          <span className="text-gray-900 dark:text-white">
-            {primaryProgress.current} / {primaryProgress.total}
-          </span>
+          <div className="flex items-center space-x-2">
+            <span className="text-gray-900 dark:text-white">
+              {primaryProgress.current} / {primaryProgress.total}
+            </span>
+            <span className="text-gray-500 dark:text-gray-400">
+              {formatProgressPercentage(primaryProgress.percentage)}
+            </span>
+          </div>
         </div>
-        <div className="mt-1 w-full bg-gray-200 rounded-full h-2 dark:bg-gray-700">
+        <div
+          className="mt-1 w-full bg-gray-200 rounded-full h-2 dark:bg-gray-700"
+          role="progressbar"
+          aria-label={`${primaryProgress.label} progress`}
+          aria-valuemin={0}
+          aria-valuemax={100}
+          aria-valuenow={getProgressPercentageValue(primaryProgress.percentage)}
+        >
           <div
             className="bg-indigo-600 h-2 rounded-full transition-all duration-300"
             style={{ width: `${primaryProgress.percentage}%` }}
@@ -904,6 +1367,8 @@ function EnhancedProgressDisplay({ experiment }: { experiment: ExperimentData })
 
 // Component for experiment status
 function ExperimentStatus({ experiment }: { experiment: ExperimentData }) {
+  const primaryProgress = experiment.progress ? getPrimaryProgress(experiment) : null
+
   const getStatusColor = (status: string) => {
     switch (status) {
       case 'completed': return 'text-green-600 bg-green-100 dark:bg-green-900 dark:text-green-400'
@@ -961,9 +1426,11 @@ function ExperimentStatus({ experiment }: { experiment: ExperimentData }) {
 
         {experiment.progress && (
           <div>
-            <div className="text-sm text-gray-500 dark:text-gray-400">Progress</div>
+            <div className="text-sm text-gray-500 dark:text-gray-400">
+              {primaryProgress?.label || 'Progress'}
+            </div>
             <div className="text-sm font-medium text-gray-900 dark:text-white">
-              {experiment.progress.current_iteration} / {experiment.progress.total_iterations}
+              {primaryProgress?.current} / {primaryProgress?.total}
             </div>
           </div>
         )}

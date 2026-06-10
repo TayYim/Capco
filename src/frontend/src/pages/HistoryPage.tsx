@@ -22,6 +22,7 @@ import { motion } from 'framer-motion'
 import toast from 'react-hot-toast'
 import { apiClient } from '../services/api'
 import type { ExperimentListItem } from '../types'
+import { formatDateTime, formatDurationSeconds, secondsBetweenTimestamps } from '../utils/timeFormat'
 import clsx from 'clsx'
 
 export function HistoryPage() {
@@ -280,6 +281,9 @@ export function HistoryPage() {
               <option value="random">Random</option>
               <option value="pso">PSO</option>
               <option value="ga">Genetic Algorithm</option>
+              <option value="de">Differential Evolution</option>
+              <option value="sa">Simulated Annealing</option>
+              <option value="bo">Bayesian Optimization</option>
             </select>
           </div>
 
@@ -342,7 +346,7 @@ export function HistoryPage() {
                     Results
                   </th>
                   <th className="px-6 py-4 text-left text-xs font-medium text-gray-500 dark:text-gray-300 uppercase tracking-wider">
-                    Duration
+                    Execution Time
                   </th>
                   <th className="px-6 py-4 text-left text-xs font-medium text-gray-500 dark:text-gray-300 uppercase tracking-wider">
                     Created
@@ -487,26 +491,6 @@ function ExperimentRow({
     }
   }
 
-  const formatDuration = (startTime: string, endTime?: string) => {
-    if (!endTime) return 'In progress...'
-
-    const start = new Date(startTime)
-    const end = new Date(endTime)
-    const duration = end.getTime() - start.getTime()
-
-    const hours = Math.floor(duration / (1000 * 60 * 60))
-    const minutes = Math.floor((duration % (1000 * 60 * 60)) / (1000 * 60))
-    const seconds = Math.floor((duration % (1000 * 60)) / 1000)
-
-    if (hours > 0) {
-      return `${hours}h ${minutes}m`
-    } else if (minutes > 0) {
-      return `${minutes}m ${seconds}s`
-    } else {
-      return `${seconds}s`
-    }
-  }
-
   return (
     <tr className="hover:bg-gray-50 dark:hover:bg-gray-700 transition-colors">
       <td className="px-6 py-4 whitespace-nowrap">
@@ -560,13 +544,18 @@ function ExperimentRow({
       </td>
 
       <td className="px-6 py-4 whitespace-nowrap text-sm text-gray-900 dark:text-white">
-        {experiment.total_iterations ? (
+        {experiment.planned_iterations ? (
           <div className="flex items-center">
             <div className="flex-1">
               <div className="text-xs text-gray-500 dark:text-gray-400">
-                {experiment.total_iterations} iterations
+                {experiment.completed_iterations ?? experiment.total_iterations ?? 0}/{experiment.planned_iterations} iterations
               </div>
-            </div>
+              {experiment.planned_scenarios !== undefined && (
+                <div className="text-xs text-gray-500 dark:text-gray-400">
+                  {experiment.completed_scenarios ?? 0}/{experiment.planned_scenarios} scenarios
+                </div>
+              )}
+              </div>
           </div>
         ) : (
           <span className="text-gray-500 dark:text-gray-400">-</span>
@@ -594,11 +583,16 @@ function ExperimentRow({
       </td>
 
       <td className="px-6 py-4 whitespace-nowrap text-sm text-gray-500 dark:text-gray-400">
-        {formatDuration(experiment.created_at, experiment.completed_at)}
+        {experiment.status === 'running' && experiment.duration_seconds === undefined
+          ? 'In progress...'
+          : formatDurationSeconds(
+              experiment.duration_seconds ??
+              secondsBetweenTimestamps(experiment.started_at || experiment.created_at, experiment.completed_at)
+            )}
       </td>
 
       <td className="px-6 py-4 whitespace-nowrap text-sm text-gray-500 dark:text-gray-400">
-        {new Date(experiment.created_at).toLocaleDateString()}
+        {formatDateTime(experiment.created_at)}
       </td>
 
       <td className="px-6 py-4 whitespace-nowrap text-right text-sm font-medium">

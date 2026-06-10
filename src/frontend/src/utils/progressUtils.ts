@@ -13,6 +13,36 @@ export interface SecondaryProgress {
   current_iteration_progress: string
 }
 
+function clamp(value: number, min: number, max: number): number {
+  return Math.min(Math.max(value, min), max)
+}
+
+function getPopulationSize(experiment: ExperimentData): number {
+  const { progress, config } = experiment
+
+  if (!progress || config.search_method === 'random') {
+    return 1
+  }
+
+  return progress.population_size || config.pso_pop_size || config.ga_pop_size || 0
+}
+
+function getCompletedOptimizationIterations(experiment: ExperimentData, completedScenarioWork: number): number {
+  const { progress } = experiment
+
+  if (!progress) {
+    return 0
+  }
+
+  const totalIterations = progress.total_iterations || 0
+  const populationSize = getPopulationSize(experiment)
+  if (!populationSize) {
+    return clamp(progress.current_iteration || 0, 0, totalIterations)
+  }
+
+  return clamp(Math.floor(completedScenarioWork / populationSize), 0, totalIterations)
+}
+
 /**
  * Get the primary progress display based on search method
  */
@@ -28,32 +58,31 @@ export function getPrimaryProgress(experiment: ExperimentData): PrimaryProgress 
       subtitle: 'No progress data available'
     }
   }
+
+  const totalScenarioWork = progress.total_scenarios || progress.total_iterations
+  const completedScenarioWork = clamp(progress.scenarios_executed || 0, 0, totalScenarioWork)
+  const percentage = totalScenarioWork > 0
+    ? (completedScenarioWork / totalScenarioWork) * 100
+    : 0
   
   if (config.search_method === 'random') {
-    // For random: show iterations (1:1 with scenarios)
-    const percentage = progress.total_iterations > 0 
-      ? (progress.current_iteration / progress.total_iterations) * 100 
-      : 0
-    
+    // For random, one completed scenario equals one completed iteration.
     return {
-      current: progress.current_iteration,
-      total: progress.total_iterations,
+      current: completedScenarioWork,
+      total: totalScenarioWork,
       percentage,
       label: 'Iterations',
-      subtitle: `${progress.scenarios_executed} scenarios executed`
+      subtitle: `${completedScenarioWork} scenarios executed`
     }
   } else {
     // For PSO/GA: show scenarios (actual work done)
-    const percentage = progress.total_scenarios > 0 
-      ? (progress.scenarios_executed / progress.total_scenarios) * 100 
-      : 0
-    
+    const completedIterations = getCompletedOptimizationIterations(experiment, completedScenarioWork)
     return {
-      current: progress.scenarios_executed,
-      total: progress.total_scenarios,
+      current: completedScenarioWork,
+      total: totalScenarioWork,
       percentage,
       label: 'Scenarios',
-      subtitle: `Iteration ${progress.current_iteration}/${progress.total_iterations}`
+      subtitle: `Completed iterations ${completedIterations}/${progress.total_iterations}`
     }
   }
 }
@@ -67,10 +96,14 @@ export function getSecondaryProgress(experiment: ExperimentData): SecondaryProgr
   if (!progress || config.search_method === 'random') {
     return null
   }
+
+  const totalScenarioWork = progress.total_scenarios || progress.total_iterations
+  const completedScenarioWork = clamp(progress.scenarios_executed || 0, 0, totalScenarioWork)
+  const completedIterations = getCompletedOptimizationIterations(experiment, completedScenarioWork)
   
   return {
-    optimization_progress: `${progress.current_iteration} / ${progress.total_iterations} iterations`,
-    current_iteration_progress: `${progress.scenarios_this_iteration} / ${progress.population_size || 0} scenarios`
+    optimization_progress: `${completedIterations} / ${progress.total_iterations} completed`,
+    current_iteration_progress: `${progress.scenarios_this_iteration} / ${progress.population_size || 0} scenarios in current population`
   }
 }
 
@@ -78,7 +111,14 @@ export function getSecondaryProgress(experiment: ExperimentData): SecondaryProgr
  * Format progress percentage for display
  */
 export function formatProgressPercentage(percentage: number): string {
-  return `${Math.round(percentage)}%`
+  return `${getProgressPercentageValue(percentage)}%`
+}
+
+/**
+ * Get the integer percentage value used for visible text and ARIA.
+ */
+export function getProgressPercentageValue(percentage: number): number {
+  return Math.floor(clamp(percentage, 0, 100))
 }
 
 /**
@@ -96,4 +136,4 @@ export function getPollingInterval(experiment: ExperimentData): number {
     return 2000 // 2 seconds for running experiments
   }
   return 10000 // 10 seconds for other statuses
-} 
+}
