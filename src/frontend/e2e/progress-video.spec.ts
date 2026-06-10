@@ -257,6 +257,8 @@ test('PSO progress labels completed populations from scenario work', async ({ pa
 })
 
 test('non-random three-iteration progress keeps data, progress, logs, and video visible', async ({ page }) => {
+  await page.setViewportSize({ width: 1800, height: 1100 })
+
   await page.routeWebSocket('**/ws/console/progress-video-exp', (websocket) => {
     websocket.send(JSON.stringify({ type: 'log', message: 'Progress fixture connected' }))
   })
@@ -350,6 +352,13 @@ test('non-random three-iteration progress keeps data, progress, logs, and video 
   await expect(page.getByText('iteration 3/3 complete')).toBeVisible()
   await expect(page.getByRole('heading', { name: 'Simulation Video' })).toBeVisible()
   await expect(page.getByText('No browser-playable simulation video artifact is available for this experiment.')).toBeVisible()
+
+  const logsBox = await page.getByRole('heading', { name: 'Experiment Logs' }).boundingBox()
+  const videoBox = await page.getByRole('heading', { name: 'Simulation Video' }).boundingBox()
+  expect(logsBox).not.toBeNull()
+  expect(videoBox).not.toBeNull()
+  expect(videoBox!.y).toBeGreaterThan(logsBox!.y)
+  expect(Math.abs(videoBox!.x - logsBox!.x)).toBeLessThan(40)
 })
 
 test('missing video metadata route waits while experiment is running', async ({ page }) => {

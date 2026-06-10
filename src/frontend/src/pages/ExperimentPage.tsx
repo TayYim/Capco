@@ -89,6 +89,7 @@ export function ExperimentPage() {
   const navigate = useNavigate()
   const queryClient = useQueryClient()
   const [selectedRoute, setSelectedRoute] = useState<string>('')
+  const [launchingExperimentId, setLaunchingExperimentId] = useState<string | null>(null)
 
   // Check if we're in edit mode (from URL params)
   const searchParams = new URLSearchParams(window.location.search)
@@ -107,6 +108,12 @@ export function ExperimentPage() {
     refetchInterval: (query) => {
       // Use utility function to determine polling interval
       if (query.state.data) {
+        if (
+          launchingExperimentId === query.state.data.id &&
+          query.state.data.status === 'created'
+        ) {
+          return 1000
+        }
         return getPollingInterval(query.state.data)
       }
       return 10000 // Default fallback
@@ -177,6 +184,11 @@ export function ExperimentPage() {
   const searchOptions = systemInfo?.available_search_methods?.length ? systemInfo.available_search_methods : FALLBACK_SEARCH_OPTIONS
   const rewardOptions = systemInfo?.available_reward_functions?.length ? systemInfo.available_reward_functions : FALLBACK_REWARD_OPTIONS
   const selectedRewardConfig = rewardOptions.find((reward) => reward.name === rewardFunction)
+  const isWaitingToLaunch = Boolean(
+    id &&
+    launchingExperimentId === id &&
+    experiment?.status === 'created'
+  )
 
   // Update selected route when route_file changes
   useEffect(() => {
@@ -184,6 +196,15 @@ export function ExperimentPage() {
       setSelectedRoute(routeFile)
     }
   }, [routeFile, selectedRoute])
+
+  useEffect(() => {
+    if (!id || launchingExperimentId !== id || !experiment) {
+      return
+    }
+    if (experiment.status !== 'created') {
+      setLaunchingExperimentId(null)
+    }
+  }, [id, launchingExperimentId, experiment])
 
   // Populate form when editing existing experiment
   useEffect(() => {
@@ -242,10 +263,11 @@ export function ExperimentPage() {
   const startMutation = useMutation({
     mutationFn: (experimentId: string) => apiClient.startExperiment(experimentId),
     onSuccess: () => {
-      toast.success('Experiment started!')
+      toast.success('Experiment launch requested')
       queryClient.invalidateQueries({ queryKey: ['experiment', id] })
     },
     onError: (error: any) => {
+      setLaunchingExperimentId(null)
       toast.error(error.response?.data?.detail || 'Failed to start experiment')
     }
   })
@@ -378,6 +400,7 @@ export function ExperimentPage() {
 
   const handleStartExperiment = () => {
     if (id) {
+      setLaunchingExperimentId(id)
       startMutation.mutate(id)
     }
   }
@@ -448,11 +471,12 @@ export function ExperimentPage() {
             {experiment.status === 'created' && (
               <button
                 onClick={handleStartExperiment}
-                disabled={startMutation.isPending}
+                disabled={startMutation.isPending || isWaitingToLaunch}
+                aria-busy={startMutation.isPending || isWaitingToLaunch}
                 className="inline-flex items-center px-6 py-3 border border-transparent text-base font-medium rounded-lg shadow-sm text-white bg-green-600 hover:bg-green-700 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-green-500 disabled:opacity-50 transition-all duration-200"
               >
                 <PlayIcon className="h-5 w-5 mr-2" />
-                {startMutation.isPending ? 'Starting...' : 'Start'}
+                {startMutation.isPending || isWaitingToLaunch ? 'Waiting to launch...' : 'Start'}
               </button>
             )}
 
@@ -838,10 +862,14 @@ export function ExperimentPage() {
           <ExperimentConfigurationSummary experiment={experiment} />
 
           <div className="grid grid-cols-1 2xl:grid-cols-5 gap-6">
-            <div className="2xl:col-span-3">
+            <div className="2xl:col-span-3 space-y-6">
               <LogViewer
                 experimentId={experiment.id}
                 isRunning={experiment.status === 'running'}
+                experimentStatus={experiment.status}
+              />
+              <ExperimentVideoPanel
+                experimentId={experiment.id}
                 experimentStatus={experiment.status}
               />
             </div>
@@ -853,10 +881,6 @@ export function ExperimentPage() {
                 title="Reward Progress"
                 isRunning={experiment.status === 'running'}
                 height={300}
-              />
-              <ExperimentVideoPanel
-                experimentId={experiment.id}
-                experimentStatus={experiment.status}
               />
             </div>
           </div>

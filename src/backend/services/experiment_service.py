@@ -1256,7 +1256,7 @@ class ExperimentService:
                 logger.info(f"Experiment {experiment_id} completed with final reward {best_reward}")
             else:
                 if return_code != 0:
-                    error_msg = f"Experiment subprocess failed with return code {return_code}"
+                    error_msg = self._format_subprocess_failure(return_code, dirs_to_check)
                 elif not has_valid_results:
                     error_msg = "Experiment completed without valid result metrics"
                 else:
@@ -1294,6 +1294,52 @@ class ExperimentService:
             if experiment_id in self._actual_output_dirs:
                 del self._actual_output_dirs[experiment_id]
             logger.info(f"Cleaned up active experiment tracking for {experiment_id}")
+
+    def _format_subprocess_failure(self, return_code: int, dirs_to_check: List[Path]) -> str:
+        base_message = f"Experiment subprocess failed with return code {return_code}"
+        failure_details = self._extract_failure_details_from_logs(dirs_to_check)
+        if not failure_details:
+            return base_message
+        return f"{base_message}: {'; '.join(failure_details)}"
+
+    def _extract_failure_details_from_logs(self, dirs_to_check: List[Path]) -> List[str]:
+        patterns = (
+            "Simulation TIMED OUT after",
+            "Error in search method",
+            "Invalid simulation result",
+            "No epoch_result.json found",
+        )
+
+        for check_dir in dirs_to_check:
+            log_file = check_dir / "fuzzing.log"
+            if not log_file.exists():
+                continue
+
+            try:
+                lines = log_file.read_text(encoding="utf-8", errors="replace").splitlines()
+            except OSError as exc:
+                logger.warning(f"Failed to read failure details from {log_file}: {exc}")
+                continue
+
+            details: List[str] = []
+            for pattern in patterns:
+                for line in reversed(lines):
+                    message = self._strip_log_prefix(line)
+                    if pattern in message and message not in details:
+                        details.append(message)
+                        break
+
+            if details:
+                return details[:3]
+
+        return []
+
+    @staticmethod
+    def _strip_log_prefix(line: str) -> str:
+        parts = line.split(" - ", 3)
+        if len(parts) == 4:
+            return parts[3].strip()
+        return line.strip()
 
     async def _cancel_stream_tasks(self, *tasks) -> None:
         for task in tasks:

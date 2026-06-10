@@ -208,6 +208,11 @@ test('creates a BA experiment through the webpage without localhost backend call
   const backendWebSocketUrls: string[] = []
   const consoleConnections: string[] = []
   let startRequests = 0
+  let startResponses = 0
+  let releaseStart: () => void
+  const startGate = new Promise<void>((resolve) => {
+    releaseStart = resolve
+  })
   let createdExperiment = experimentStatus({
     name: 'E2E BA Workflow',
     route_id: '1',
@@ -281,12 +286,14 @@ test('creates a BA experiment through the webpage without localhost backend call
 
     if (url.pathname === '/api/experiments/e2e-exp-1/start' && request.method() === 'POST') {
       startRequests += 1
+      await startGate
       createdExperiment = {
         ...createdExperiment,
-        status: 'running',
+        status: 'created',
         started_at: '2026-06-09T00:01:00',
       }
       await route.fulfill({ json: createdExperiment })
+      startResponses += 1
       return
     }
 
@@ -350,6 +357,14 @@ test('creates a BA experiment through the webpage without localhost backend call
   await expect(page.getByRole('heading', { name: 'Simulation Video' })).toBeVisible()
   await expect(page.getByText('No browser-playable simulation video artifact is available for this experiment.')).toBeVisible()
   await page.getByRole('button', { name: 'Start' }).click()
+  await expect(page.getByRole('button', { name: 'Waiting to launch...' })).toBeDisabled()
+  releaseStart()
+  await expect.poll(() => startResponses).toBe(1)
+  await expect(page.getByRole('button', { name: 'Waiting to launch...' })).toBeDisabled()
+  createdExperiment = {
+    ...createdExperiment,
+    status: 'running',
+  }
   await expect(page.getByRole('button', { name: 'Stop' })).toBeVisible()
   await expect.poll(() => backendWebSocketUrls.length).toBeGreaterThan(0)
   await expect.poll(() => consoleConnections.length).toBeGreaterThan(0)

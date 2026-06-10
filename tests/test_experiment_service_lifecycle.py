@@ -250,3 +250,52 @@ def test_subprocess_failure_with_invalid_result_file_marks_experiment_failed(ser
         assert status.error_message == "Experiment subprocess failed with return code 1"
 
     asyncio.run(scenario())
+
+
+def test_subprocess_failure_surfaces_simulation_log_cause(service, monkeypatch):
+    async def scenario():
+        experiment = await service.create_experiment(_config("Timeout Log Failure"))
+        output_dir = Path(experiment.output_directory)
+        (output_dir / "best_solution.json").write_text(
+            json.dumps({
+                "best_reward": None,
+                "best_parameters": None,
+                "collision_found": False,
+            }),
+            encoding="utf-8",
+        )
+        (output_dir / "fuzzing.log").write_text(
+            "\n".join([
+                "2026-06-10 10:18:31,069 - __main__ - ERROR - Simulation TIMED OUT after 300 seconds!",
+                "2026-06-10 10:18:33,229 - __main__ - ERROR - Error in search method bo: No valid solution found during Bayesian Optimization",
+            ]),
+            encoding="utf-8",
+        )
+
+        class FailedProcess:
+            pid = 12345
+            returncode = 1
+            stdout = None
+            stderr = None
+
+            async def wait(self):
+                return self.returncode
+
+        async def fake_create_subprocess_exec(*args, **kwargs):
+            return FailedProcess()
+
+        monkeypatch.setattr(experiment_service_module, "full_carla_cleanup", lambda logger: True)
+        monkeypatch.setattr(experiment_service_module.time, "sleep", lambda seconds: None)
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_create_subprocess_exec)
+
+        await experiment_service_module.ExperimentService._run_experiment_task(service, experiment.id)
+
+        status = await service.get_experiment(experiment.id)
+        assert status.status == ExperimentStatusEnum.FAILED
+        assert status.error_message == (
+            "Experiment subprocess failed with return code 1: "
+            "Simulation TIMED OUT after 300 seconds!; "
+            "Error in search method bo: No valid solution found during Bayesian Optimization"
+        )
+
+    asyncio.run(scenario())
