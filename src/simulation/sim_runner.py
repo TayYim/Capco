@@ -21,6 +21,7 @@ import sys
 import os
 import math
 import select
+import socket
 import termios
 import tty
 from pathlib import Path
@@ -54,6 +55,52 @@ from rewards import RewardRegistry, compile_custom_reward_formula, validate_cust
 
 
 POPULATION_SEARCH_METHODS = {"pso", "ga", "de"}
+DEFAULT_ROUTE_FILE = "default"
+APOLLO_DEFAULT_ROUTE_FILE = "capco_route1_short_no_scenarios"
+APOLLO_ROUTE_PROBE_RUNTIME_DEFAULTS = {
+    "CAPCO_APOLLO_PERCEPTION_SWITCH": "1",
+    "CAPCO_APOLLO_ENABLE_ROUTE_WAYPOINTS": "0",
+    "CAPCO_APOLLO_ENABLE_LANE_FOLLOW_REISSUE": "1",
+    "CAPCO_APOLLO_RESTART_ON_STALE_PLANNING": "1",
+    "CAPCO_APOLLO_PACE_BRIDGE_TICKS": "1",
+    "CAPCO_APOLLO_ROUTE_WAYPOINT_SPACING_METERS": "20",
+    "CAPCO_APOLLO_LOW_SPEED_THROTTLE_FLOOR": "0.6",
+    "CAPCO_APOLLO_LOW_SPEED_THRESHOLD_MPS": "0.6",
+    "CAPCO_APOLLO_LOW_SPEED_MIN_DESTINATION_DISTANCE_M": "0",
+    "CAPCO_APOLLO_MAX_ABS_STEER": "0.05",
+}
+APOLLO_ROUTE_PROBE_ROUTE_DEFAULTS = {
+    "capco_route2_no_scenarios_probe": {
+        "CAPCO_APOLLO_STEERING_TARGET_SIGN": "-1",
+    },
+    "capco_route3_no_scenarios_probe": {
+        "CAPCO_APOLLO_STEERING_TARGET_SIGN": "1",
+    },
+}
+APOLLO_ROUTE_PROBE_FILES = set(APOLLO_ROUTE_PROBE_ROUTE_DEFAULTS)
+
+
+def resolve_default_route_file(agent: str, route_file: Optional[str]) -> str:
+    if route_file:
+        return route_file
+    if agent == "apollo":
+        return APOLLO_DEFAULT_ROUTE_FILE
+    return DEFAULT_ROUTE_FILE
+
+
+def _route_file_key(route_file: str) -> str:
+    return Path(str(route_file)).stem
+
+
+def apply_apollo_route_runtime_defaults(env: Dict[str, str], route_file: str) -> None:
+    route_key = _route_file_key(route_file)
+    if route_key not in APOLLO_ROUTE_PROBE_FILES:
+        return
+
+    for key, value in APOLLO_ROUTE_PROBE_RUNTIME_DEFAULTS.items():
+        env.setdefault(key, value)
+    for key, value in APOLLO_ROUTE_PROBE_ROUTE_DEFAULTS[route_key].items():
+        env.setdefault(key, value)
 
 
 def load_env_config(config_path: Optional[Union[str, Path]] = None) -> Dict[str, str]:
@@ -785,10 +832,12 @@ class ScenarioFuzzer:
                 raise RuntimeError("Failed to restart CARLA")
         
         # Run simulation
+        self._clear_runtime_result_files()
         run_status = self.run_simulation_with_timeout(self.current_iteration)
 
         # Process results
         result = self.process_epoch_result(self.current_iteration)
+        result.update(self._current_parameter_fields(parameters))
         result["simulation_exit_code"] = run_status
         result["valid_result"] = self._is_valid_simulation_result(result, run_status)
         result["reward_config"] = getattr(self, "reward_config", {})
@@ -845,6 +894,14 @@ class ScenarioFuzzer:
             self.progress_logger.end_iteration(self.current_optimization_iteration)
         
         return reward
+
+    def _current_parameter_fields(self, parameters: List[float]) -> Dict[str, Any]:
+        """Return CSV-ready scenario parameter fields for this candidate."""
+        return {
+            f"param_{param_name}": parameters[index]
+            for index, param_name in enumerate(self._param_names)
+            if index < len(parameters)
+        }
 
     def _update_scenario_xml(self, parameters: List[float]):
         """Update the scenario XML file with new parameter values."""
@@ -1119,21 +1176,15 @@ class ScenarioFuzzer:
                   lb=lb, ub=ub, w=w, c1=c1, c2=c2)  # type: ignore
         
         # Run PSO
-        best_x, best_y = pso.run()
+        pso.run()
         
         # End the final iteration
         if self.current_optimization_iteration > 0:
             self.progress_logger.end_iteration(self.current_optimization_iteration)
         
-        # Ensure best_y is a scalar value
-        if hasattr(best_y, 'item'):
-            best_y = best_y.item()  # Convert numpy scalar to Python scalar
-        elif isinstance(best_y, np.ndarray):
-            best_y = float(best_y[0])  # Take first element if array
-        else:
-            best_y = float(best_y)  # Regular float conversion for other cases
-        
-        return best_x.tolist(), best_y
+        if self.best_solution is None:
+            raise ValueError("No valid solution found during Particle Swarm Optimization")
+        return list(self.best_solution), float(self.best_reward)
 
     @SearchMethodRegistry.register('ga')
     @search_method_decorator('ga')
@@ -1194,13 +1245,15 @@ class ScenarioFuzzer:
                 lb=lb, ub=ub, prob_mut=prob_mut, precision=1e-7)  # type: ignore
         
         # Run GA
-        best_x, best_y = ga.run()
+        ga.run()
         
         # End the final iteration
         if self.current_optimization_iteration > 0:
             self.progress_logger.end_iteration(self.current_optimization_iteration)
         
-        return best_x.tolist(), float(best_y)
+        if self.best_solution is None:
+            raise ValueError("No valid solution found during Genetic Algorithm")
+        return list(self.best_solution), float(self.best_reward)
 
     @SearchMethodRegistry.register('de')
     @search_method_decorator('de')
@@ -1530,11 +1583,76 @@ class ScenarioFuzzer:
     def is_carla_responsive(self) -> bool:
         """Check if Carla is running and responsive."""
         try:
+            with socket.create_connection(("127.0.0.1", 2000), timeout=2.0):
+                return True
+        except OSError:
+            pass
+
+        if self.carla_process is not None and self.carla_process.poll() is not None:
+            self.logger.warning(
+                "CARLA launcher exited before port 2000 became responsive "
+                f"(exit code: {self.carla_process.returncode})"
+            )
+            return False
+
+        try:
             result = subprocess.run(["pgrep", "-f", "CarlaUE4"], 
                                  capture_output=True, check=False)
-            return result.returncode == 0
+            if result.returncode == 0:
+                self.logger.debug("CARLA process exists but port 2000 is not accepting connections")
+            return False
         except Exception:
             return False
+
+    def _runtime_logs_dir(self) -> Path:
+        log_dir = self.output_dir / "runtime_logs"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        return log_dir
+
+    def _simulation_run_dir(self, run_num: int) -> Path:
+        run_dir = self.output_dir / "runs" / f"run_{run_num:04d}"
+        run_dir.mkdir(parents=True, exist_ok=True)
+        return run_dir
+
+    def _terminate_process_group(self, process: subprocess.Popen, grace_seconds: float = 5.0):
+        """Terminate a process group started with start_new_session=True."""
+        try:
+            pgid = os.getpgid(process.pid)
+        except ProcessLookupError:
+            pgid = process.pid
+
+        try:
+            os.killpg(pgid, signal.SIGTERM)
+        except ProcessLookupError:
+            return
+
+        try:
+            process.wait(timeout=grace_seconds)
+        except subprocess.TimeoutExpired:
+            pass
+
+        if not self._process_group_exists(pgid):
+            return
+
+        try:
+            os.killpg(pgid, signal.SIGKILL)
+        except ProcessLookupError:
+            return
+        try:
+            process.wait(timeout=grace_seconds)
+        except subprocess.TimeoutExpired:
+            self.logger.warning("Timed-out simulation process group did not exit after SIGKILL")
+        if self._process_group_exists(pgid):
+            self.logger.warning("Simulation process group may still have live members after SIGKILL")
+
+    def _process_group_exists(self, pgid: int) -> bool:
+        try:
+            os.killpg(pgid, 0)
+            return True
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
             
     def start_carla(self):
         """Start Carla simulator."""
@@ -1543,6 +1661,7 @@ class ScenarioFuzzer:
         # Kill any existing instances more thoroughly
         self.logger.info("Cleaning up any existing CARLA processes...")
         self.kill_carla_processes(force=True)
+        self.carla_process = None
         
         # Apollo-specific container check
         if self.agent == "apollo":
@@ -1561,31 +1680,43 @@ class ScenarioFuzzer:
             cmd.append("-RenderOffScreen")
             
         try:
+            carla_log_path = self._runtime_logs_dir() / f"carla_start_{datetime.now().strftime('%Y%m%d_%H%M%S')}.log"
+            self.logger.info(f"CARLA startup log: {carla_log_path}")
+
             # Start Carla
-            self.carla_process = subprocess.Popen(
-                cmd, 
-                cwd=str(self.carla_path),
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                preexec_fn=os.setsid  # Create new process group
-            )
+            with carla_log_path.open("ab") as carla_log:
+                self.carla_process = subprocess.Popen(
+                    cmd,
+                    cwd=str(self.carla_path),
+                    stdout=carla_log,
+                    stderr=subprocess.STDOUT,
+                    start_new_session=True,
+                )
             
             self.carla_running = True
             self.runs_since_restart = 0
             
-            # Wait longer for initialization, especially for Apollo
-            initialization_time = 20 if self.agent == "apollo" else 15
-            self.logger.info(f"Waiting for Carla to initialize ({initialization_time}s)...")
-            time.sleep(initialization_time)
-            
-            # Check if CARLA is actually running
-            if not self.is_carla_responsive():
-                raise Exception("CARLA failed to start properly")
-            
-            self.logger.info(f"CARLA started successfully for {self.agent} agent")
-            return True
+            # Wait for a real simulator listener, not only a process name.
+            initialization_timeout = 90 if self.agent == "apollo" else 60
+            self.logger.info(f"Waiting for CARLA to become responsive (up to {initialization_timeout}s)...")
+            deadline = time.monotonic() + initialization_timeout
+            while time.monotonic() < deadline:
+                if self.is_carla_responsive():
+                    self.logger.info(f"CARLA started successfully for {self.agent} agent")
+                    return True
+                if self.carla_process is not None and self.carla_process.poll() is not None:
+                    raise Exception(
+                        "CARLA launcher exited before port 2000 opened "
+                        f"(exit code: {self.carla_process.returncode}); see {carla_log_path}"
+                    )
+                time.sleep(2)
+
+            raise Exception(f"CARLA failed to open port 2000; see {carla_log_path}")
             
         except Exception as e:
+            if self.carla_process is not None:
+                self._terminate_process_group(self.carla_process)
+            self.carla_running = False
             self.logger.error(f"Failed to start Carla: {e}")
             return False
             
@@ -1604,6 +1735,7 @@ class ScenarioFuzzer:
         # Prepare environment
         env = os.environ.copy()
         env["CURRENT_RUN_NUMBER"] = str(run_num)
+        run_dir = self._simulation_run_dir(run_num)
         if getattr(self, "record_video", False):
             frame_dir = self._prepare_video_frame_dir(run_num)
             env["CAPCO_VIDEO_FRAME_DIR"] = str(frame_dir)
@@ -1614,46 +1746,56 @@ class ScenarioFuzzer:
         # Prepare command based on agent type
         if self.agent == "apollo":
             simulate_script = self.script_dir / "simulate_apollo.sh"
+            env["CAPCO_APOLLO_AGENT_LOG"] = str(run_dir / "apollo_agent.log")
+            apply_apollo_route_runtime_defaults(env, self.route_file)
+            self.logger.info(f"Apollo agent log: {env['CAPCO_APOLLO_AGENT_LOG']}")
         else:  # Default to BA agent
             simulate_script = self.script_dir / "simulate_ba.sh"
         
         cmd = ["bash", str(simulate_script), str(self.route_id), self.route_file]
+        stdout_path = run_dir / "simulation_stdout.log"
+        stderr_path = run_dir / "simulation_stderr.log"
+        self.logger.info(f"Simulation stdout log: {stdout_path}")
+        self.logger.info(f"Simulation stderr log: {stderr_path}")
         
         try:
-            # Run with timeout
-            result = subprocess.run(
-                cmd,
-                cwd=str(self.script_dir),
-                env=env,
-                timeout=self.timeout_seconds,
-                capture_output=True,
-                text=True
-            )
+            with stdout_path.open("w", encoding="utf-8") as stdout_log, stderr_path.open("w", encoding="utf-8") as stderr_log:
+                process = subprocess.Popen(
+                    cmd,
+                    cwd=str(self.script_dir),
+                    env=env,
+                    stdout=stdout_log,
+                    stderr=stderr_log,
+                    text=True,
+                    start_new_session=True,
+                )
+
+                try:
+                    returncode = process.wait(timeout=self.timeout_seconds)
+                except subprocess.TimeoutExpired:
+                    self.logger.error(f"Simulation TIMED OUT after {self.timeout_seconds} seconds!")
+                    self._terminate_process_group(process)
+
+                    # Apollo-specific timeout recovery
+                    if self.agent == "apollo":
+                        self.logger.info("Restarting Apollo container due to timeout...")
+                        self._restart_apollo_container()
+
+                    return 124
             
-            if result.returncode == 0:
+            if returncode == 0:
                 self.logger.info("Simulation completed successfully.")
                 return 0
             else:
-                self.logger.error(f"Simulation failed with exit code {result.returncode}")
-                if result.stderr:
-                    self.logger.debug(f"Error output: {result.stderr}")
+                self.logger.error(f"Simulation failed with exit code {returncode}; see {stderr_path}")
                 
                 # Apollo-specific error recovery
                 if self.agent == "apollo":
                     self.logger.info("Attempting Apollo container restart due to simulation failure...")
                     self._restart_apollo_container()
                 
-                return result.returncode
+                return returncode
                 
-        except subprocess.TimeoutExpired:
-            self.logger.error(f"Simulation TIMED OUT after {self.timeout_seconds} seconds!")
-            
-            # Apollo-specific timeout recovery
-            if self.agent == "apollo":
-                self.logger.info("Restarting Apollo container due to timeout...")
-                self._restart_apollo_container()
-            
-            return 124  # Timeout exit code
         except Exception as e:
             self.logger.error(f"Error running simulation: {e}")
             
@@ -1803,8 +1945,16 @@ class ScenarioFuzzer:
             'valid_result': False,
             'invalid_reason': None,
         }
-        result.update(self.scenario_parameters)
+        result.update(self._scenario_metadata_fields())
         return result
+
+    def _scenario_metadata_fields(self) -> Dict[str, Any]:
+        """Return static scenario metadata without candidate parameter fields."""
+        return {
+            key: value
+            for key, value in getattr(self, "scenario_parameters", {}).items()
+            if not key.startswith("param_")
+        }
 
     def _is_valid_simulation_result(self, result: Dict, run_status: int) -> bool:
         """Return whether a run produced usable simulator metrics."""
@@ -1943,8 +2093,9 @@ class ScenarioFuzzer:
                 'invalid_reason': None,
             }
             
-            # Add scenario parameters to the result
-            result.update(self.scenario_parameters)
+            # Add static scenario metadata. Candidate parameters are attached
+            # by _evaluate_scenario so failed rows cannot inherit stale XML values.
+            result.update(self._scenario_metadata_fields())
             result = self._apply_leaderboard_validity(result, leaderboard_result)
             
             # Extract collision status if available
@@ -2018,13 +2169,34 @@ class ScenarioFuzzer:
                     'valid_result', 'invalid_reason'
                 ]
                 
-                # Add scenario parameter columns dynamically
+                # Add scenario and candidate parameter columns dynamically.
                 scenario_fieldnames = []
-                if self.scenario_parameters:
-                    # Order scenario columns consistently
-                    scenario_keys = ['scenario_name', 'scenario_type'] + [k for k in sorted(self.scenario_parameters.keys()) 
-                                                                         if k not in ['scenario_name', 'scenario_type']]
-                    scenario_fieldnames = scenario_keys
+                for key in ['scenario_name', 'scenario_type']:
+                    if key in self.scenario_parameters or any(key in result for result in self.experiment_results):
+                        scenario_fieldnames.append(key)
+
+                ordered_param_fields = [
+                    f"param_{param_name}"
+                    for param_name in getattr(self, "_param_names", [])
+                ]
+                result_param_fields = sorted(
+                    key
+                    for result in self.experiment_results
+                    for key in result
+                    if key.startswith("param_")
+                )
+                scenario_param_fields = sorted(
+                    key
+                    for key in self.scenario_parameters
+                    if key.startswith("param_")
+                )
+                for key in ordered_param_fields + scenario_param_fields + result_param_fields:
+                    if key not in scenario_fieldnames:
+                        scenario_fieldnames.append(key)
+
+                for key in sorted(self.scenario_parameters.keys()):
+                    if key not in ['scenario_name', 'scenario_type'] and not key.startswith("param_"):
+                        scenario_fieldnames.append(key)
                 
                 # Combine all fieldnames
                 fieldnames = base_fieldnames + scenario_fieldnames
@@ -2067,24 +2239,7 @@ class ScenarioFuzzer:
     def clear_existing_logs(self):
         """Clear existing log files to prevent mixing with previous experiments."""
         self.logger.info("Clearing existing log files...")
-        
-        # Clear epoch result file from previous runs
-        epoch_file = self.script_dir / "epoch_result.json"
-        if epoch_file.exists():
-            try:
-                epoch_file.unlink()
-                self.logger.debug("Removed previous epoch_result.json")
-            except Exception as e:
-                self.logger.debug(f"Could not remove epoch_result.json: {e}")
-
-        # Clear leaderboard checkpoint from previous runs to avoid stale route status.
-        leaderboard_file = self.project_root / "dependencies" / "leaderboard" / "results.json"
-        if leaderboard_file.exists():
-            try:
-                leaderboard_file.unlink()
-                self.logger.debug("Removed previous leaderboard results.json")
-            except Exception as e:
-                self.logger.debug(f"Could not remove leaderboard results.json: {e}")
+        self._clear_runtime_result_files()
         
         # Clear other output files if needed
         patterns = ["SPEC_*", "*.npy", "*.csv", "*.npz"]
@@ -2092,6 +2247,35 @@ class ScenarioFuzzer:
             for file_path in self.script_dir.glob(pattern):
                 try:
                     file_path.unlink()
+                except Exception as e:
+                    self.logger.debug(f"Could not remove {file_path}: {e}")
+
+    def _runtime_result_files(self) -> List[Path]:
+        """Return runtime files that must not leak across simulation runs."""
+        files = []
+
+        script_dir = getattr(self, "script_dir", None)
+        if script_dir is not None:
+            files.append(Path(script_dir) / "epoch_result.json")
+
+        project_root = getattr(self, "project_root", None)
+        if project_root is not None:
+            files.append(
+                Path(project_root)
+                / "dependencies"
+                / "leaderboard"
+                / "results.json"
+            )
+
+        return files
+
+    def _clear_runtime_result_files(self):
+        """Clear per-run result files before processing a new simulation run."""
+        for file_path in self._runtime_result_files():
+            if file_path.exists():
+                try:
+                    file_path.unlink()
+                    self.logger.debug(f"Removed stale runtime result file: {file_path}")
                 except Exception as e:
                     self.logger.debug(f"Could not remove {file_path}: {e}")
 
@@ -2164,8 +2348,11 @@ Examples:
                        help="Search method to use (default: random)")
     parser.add_argument("--iterations", type=int, default=10,
                        help="Number of iterations/generations (default: 10)")
-    parser.add_argument("--route-file", type=str, default="default",
-                       help="Name of the route file (default: default)")
+    parser.add_argument("--route-file", type=str, default=None,
+                       help=(
+                           "Name of the route file. Defaults to default for Behavior Agent "
+                           "and capco_route1_short_no_scenarios for Apollo."
+                       ))
     parser.add_argument("--timeout", type=int, default=300,
                        help="Max seconds to wait for a simulation to complete (default: 300)")
     parser.add_argument("--headless", action="store_true",
@@ -2233,6 +2420,7 @@ Examples:
                        help="Bayesian Optimization exploration weight (default: 1.0)")
     
     args = parser.parse_args()
+    args.route_file = resolve_default_route_file(args.agent, args.route_file)
     
     # Validate arguments
     if args.iterations <= 0:

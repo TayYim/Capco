@@ -123,6 +123,24 @@ def test_bayesian_optimization_runs_one_evaluation_per_iteration(tmp_path):
     assert best_reward == fuzzer.best_reward
 
 
+def test_bayesian_optimization_raises_when_all_rewards_are_non_finite(tmp_path):
+    fuzzer = _algorithm_fuzzer(tmp_path, "bo", iterations=3)
+
+    def evaluate(parameters):
+        fuzzer.current_iteration += 1
+        fuzzer.evaluations.append([float(value) for value in parameters])
+        return float("inf")
+
+    fuzzer._evaluate_scenario = evaluate
+
+    with pytest.raises(ValueError, match="No valid solution"):
+        fuzzer.search_bo(iterations=3, initial_samples=3, candidate_pool=8)
+
+    assert len(fuzzer.evaluations) == 3
+    assert fuzzer.best_solution is None
+    assert fuzzer.best_reward == float("inf")
+
+
 @pytest.mark.skipif(not SKO_AVAILABLE, reason="scikit-opt is required for PSO and GA")
 def test_particle_swarm_runs_three_iteration_population_budget(tmp_path):
     fuzzer = _algorithm_fuzzer(tmp_path, "pso", iterations=3)
@@ -135,6 +153,25 @@ def test_particle_swarm_runs_three_iteration_population_budget(tmp_path):
 
 
 @pytest.mark.skipif(not SKO_AVAILABLE, reason="scikit-opt is required for PSO and GA")
+def test_particle_swarm_raises_when_all_rewards_are_non_finite(tmp_path):
+    fuzzer = _algorithm_fuzzer(tmp_path, "pso", iterations=2)
+
+    def evaluate(parameters):
+        fuzzer.current_iteration += 1
+        fuzzer.evaluations.append([float(value) for value in parameters])
+        return float("inf")
+
+    fuzzer._evaluate_scenario = evaluate
+
+    with pytest.raises(ValueError, match="No valid solution"):
+        fuzzer.search_pso(iterations=2, pop_size=4)
+
+    assert fuzzer.evaluations
+    assert fuzzer.best_solution is None
+    assert fuzzer.best_reward == float("inf")
+
+
+@pytest.mark.skipif(not SKO_AVAILABLE, reason="scikit-opt is required for PSO and GA")
 def test_genetic_algorithm_runs_three_generation_population_budget(tmp_path):
     fuzzer = _algorithm_fuzzer(tmp_path, "ga", iterations=3)
 
@@ -143,6 +180,25 @@ def test_genetic_algorithm_runs_three_generation_population_budget(tmp_path):
     assert len(fuzzer.evaluations) == 9
     assert len(best_parameters) == 2
     assert math.isfinite(best_reward)
+
+
+@pytest.mark.skipif(not SKO_AVAILABLE, reason="scikit-opt is required for PSO and GA")
+def test_genetic_algorithm_raises_when_all_rewards_are_non_finite(tmp_path):
+    fuzzer = _algorithm_fuzzer(tmp_path, "ga", iterations=2)
+
+    def evaluate(parameters):
+        fuzzer.current_iteration += 1
+        fuzzer.evaluations.append([float(value) for value in parameters])
+        return float("inf")
+
+    fuzzer._evaluate_scenario = evaluate
+
+    with pytest.raises(ValueError, match="No valid solution"):
+        fuzzer.search_ga(iterations=2, pop_size=4)
+
+    assert fuzzer.evaluations
+    assert fuzzer.best_solution is None
+    assert fuzzer.best_reward == float("inf")
 
 
 def test_bayesian_optimization_excludes_non_finite_rewards_from_surrogate(monkeypatch, tmp_path):

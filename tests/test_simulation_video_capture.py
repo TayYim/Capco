@@ -1,4 +1,6 @@
 import logging
+import signal
+import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -8,6 +10,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_ROOT))
 sys.path.insert(0, str(PROJECT_ROOT / "src" / "simulation"))
 
+import sim_runner  # noqa: E402
 from sim_runner import ScenarioFuzzer  # noqa: E402
 
 
@@ -26,16 +29,31 @@ def _minimal_fuzzer(tmp_path: Path) -> ScenarioFuzzer:
     return fuzzer
 
 
+class FakeSimulationProcess:
+    pid = 12345
+
+    def __init__(self, returncode: int = 0):
+        self.returncode = returncode
+
+    def wait(self, timeout=None):
+        return self.returncode
+
+
+def _patch_successful_simulation(monkeypatch, captured: dict):
+    def fake_popen(cmd, **kwargs):
+        captured["cmd"] = cmd
+        captured["env"] = kwargs["env"]
+        captured["kwargs"] = kwargs
+        return FakeSimulationProcess(returncode=0)
+
+    monkeypatch.setattr(sim_runner.subprocess, "Popen", fake_popen)
+
+
 def test_run_simulation_sets_video_capture_environment(monkeypatch, tmp_path):
     fuzzer = _minimal_fuzzer(tmp_path)
     captured = {}
 
-    def fake_run(cmd, **kwargs):
-        captured["cmd"] = cmd
-        captured["env"] = kwargs["env"]
-        return SimpleNamespace(returncode=0, stderr="")
-
-    monkeypatch.setattr("src.simulation.sim_runner.subprocess.run", fake_run)
+    _patch_successful_simulation(monkeypatch, captured)
 
     assert fuzzer.run_simulation_with_timeout(3) == 0
 
@@ -52,16 +70,172 @@ def test_run_simulation_can_disable_video_capture(monkeypatch, tmp_path):
     fuzzer.record_video = False
     captured = {}
 
-    def fake_run(cmd, **kwargs):
-        captured["env"] = kwargs["env"]
-        return SimpleNamespace(returncode=0, stderr="")
-
-    monkeypatch.setattr("src.simulation.sim_runner.subprocess.run", fake_run)
+    _patch_successful_simulation(monkeypatch, captured)
 
     assert fuzzer.run_simulation_with_timeout(1) == 0
 
     assert "CAPCO_VIDEO_FRAME_DIR" not in captured["env"]
     assert not (tmp_path / "video_frames").exists()
+
+
+def test_run_simulation_sets_unique_apollo_agent_log(monkeypatch, tmp_path):
+    fuzzer = _minimal_fuzzer(tmp_path)
+    fuzzer.agent = "apollo"
+    fuzzer.record_video = False
+    fuzzer._is_apollo_container_running = lambda: True
+    captured = {}
+
+    _patch_successful_simulation(monkeypatch, captured)
+
+    assert fuzzer.run_simulation_with_timeout(2) == 0
+
+    assert captured["env"]["CAPCO_APOLLO_AGENT_LOG"] == str(
+        tmp_path / "runs" / "run_0002" / "apollo_agent.log"
+    )
+
+
+def test_run_simulation_sets_route_probe_apollo_runtime_defaults(monkeypatch, tmp_path):
+    fuzzer = _minimal_fuzzer(tmp_path)
+    fuzzer.agent = "apollo"
+    fuzzer.record_video = False
+    fuzzer.route_id = "3"
+    fuzzer.route_file = "capco_route3_no_scenarios_probe"
+    fuzzer._is_apollo_container_running = lambda: True
+    captured = {}
+
+    _patch_successful_simulation(monkeypatch, captured)
+
+    assert fuzzer.run_simulation_with_timeout(1) == 0
+
+    assert captured["env"]["CAPCO_APOLLO_PERCEPTION_SWITCH"] == "1"
+    assert captured["env"]["CAPCO_APOLLO_ENABLE_ROUTE_WAYPOINTS"] == "0"
+    assert captured["env"]["CAPCO_APOLLO_ENABLE_LANE_FOLLOW_REISSUE"] == "1"
+    assert captured["env"]["CAPCO_APOLLO_RESTART_ON_STALE_PLANNING"] == "1"
+    assert captured["env"]["CAPCO_APOLLO_PACE_BRIDGE_TICKS"] == "1"
+    assert captured["env"]["CAPCO_APOLLO_ROUTE_WAYPOINT_SPACING_METERS"] == "20"
+    assert captured["env"]["CAPCO_APOLLO_LOW_SPEED_THROTTLE_FLOOR"] == "0.6"
+    assert captured["env"]["CAPCO_APOLLO_LOW_SPEED_THRESHOLD_MPS"] == "0.6"
+    assert captured["env"]["CAPCO_APOLLO_LOW_SPEED_MIN_DESTINATION_DISTANCE_M"] == "0"
+    assert captured["env"]["CAPCO_APOLLO_STEERING_TARGET_SIGN"] == "1"
+    assert captured["env"]["CAPCO_APOLLO_MAX_ABS_STEER"] == "0.05"
+
+
+def test_run_simulation_sets_route2_legacy_steering_sign(monkeypatch, tmp_path):
+    fuzzer = _minimal_fuzzer(tmp_path)
+    fuzzer.agent = "apollo"
+    fuzzer.record_video = False
+    fuzzer.route_id = "2"
+    fuzzer.route_file = "capco_route2_no_scenarios_probe"
+    fuzzer._is_apollo_container_running = lambda: True
+    captured = {}
+
+    _patch_successful_simulation(monkeypatch, captured)
+
+    assert fuzzer.run_simulation_with_timeout(1) == 0
+
+    assert captured["env"]["CAPCO_APOLLO_STEERING_TARGET_SIGN"] == "-1"
+    assert captured["env"]["CAPCO_APOLLO_MAX_ABS_STEER"] == "0.05"
+
+
+def test_run_simulation_does_not_override_user_apollo_runtime_env(monkeypatch, tmp_path):
+    fuzzer = _minimal_fuzzer(tmp_path)
+    fuzzer.agent = "apollo"
+    fuzzer.record_video = False
+    fuzzer.route_id = "2"
+    fuzzer.route_file = "capco_route2_no_scenarios_probe"
+    fuzzer._is_apollo_container_running = lambda: True
+    monkeypatch.setenv("CAPCO_APOLLO_LOW_SPEED_THROTTLE_FLOOR", "0.0")
+    captured = {}
+
+    _patch_successful_simulation(monkeypatch, captured)
+
+    assert fuzzer.run_simulation_with_timeout(1) == 0
+
+    assert captured["env"]["CAPCO_APOLLO_LOW_SPEED_THROTTLE_FLOOR"] == "0.0"
+
+
+def test_run_simulation_starts_new_session_without_preexec_fn(monkeypatch, tmp_path):
+    fuzzer = _minimal_fuzzer(tmp_path)
+    captured = {}
+
+    _patch_successful_simulation(monkeypatch, captured)
+
+    assert fuzzer.run_simulation_with_timeout(1) == 0
+
+    assert captured["kwargs"]["start_new_session"] is True
+    assert "preexec_fn" not in captured["kwargs"]
+
+
+def test_run_simulation_timeout_terminates_process_group_and_restarts_apollo(monkeypatch, tmp_path):
+    fuzzer = _minimal_fuzzer(tmp_path)
+    fuzzer.agent = "apollo"
+    fuzzer.record_video = False
+    fuzzer.timeout_seconds = 5
+    fuzzer._is_apollo_container_running = lambda: True
+    restarts = []
+    fuzzer._restart_apollo_container = lambda: restarts.append("restart")
+    terminated = []
+    fuzzer._terminate_process_group = lambda process: terminated.append(process)
+
+    class TimeoutProcess:
+        pid = 12345
+
+        def wait(self, timeout=None):
+            raise subprocess.TimeoutExpired(cmd="simulate_apollo", timeout=timeout)
+
+    process = TimeoutProcess()
+    captured = {}
+
+    def fake_popen(cmd, **kwargs):
+        captured["kwargs"] = kwargs
+        return process
+
+    monkeypatch.setattr(sim_runner.subprocess, "Popen", fake_popen)
+
+    assert fuzzer.run_simulation_with_timeout(4) == 124
+    assert captured["kwargs"]["start_new_session"] is True
+    assert "preexec_fn" not in captured["kwargs"]
+    assert terminated == [process]
+    assert restarts == ["restart"]
+
+
+def test_terminate_process_group_escalates_when_group_survives_wrapper_exit(monkeypatch, tmp_path):
+    fuzzer = _minimal_fuzzer(tmp_path)
+    process = FakeSimulationProcess(returncode=0)
+    pgid = 54321
+    calls = []
+
+    monkeypatch.setattr(sim_runner.os, "getpgid", lambda pid: pgid)
+
+    def fake_killpg(target_pgid, sig):
+        calls.append((target_pgid, sig))
+
+    monkeypatch.setattr(sim_runner.os, "killpg", fake_killpg)
+
+    fuzzer._terminate_process_group(process, grace_seconds=0)
+
+    assert (pgid, signal.SIGTERM) in calls
+    assert (pgid, signal.SIGKILL) in calls
+
+
+def test_terminate_process_group_uses_process_pid_when_launcher_was_reaped(monkeypatch, tmp_path):
+    fuzzer = _minimal_fuzzer(tmp_path)
+    process = FakeSimulationProcess(returncode=0)
+    calls = []
+
+    def reaped_launcher(pid):
+        raise ProcessLookupError
+
+    monkeypatch.setattr(sim_runner.os, "getpgid", reaped_launcher)
+
+    def fake_killpg(target_pgid, sig):
+        calls.append((target_pgid, sig))
+
+    monkeypatch.setattr(sim_runner.os, "killpg", fake_killpg)
+
+    fuzzer._terminate_process_group(process, grace_seconds=0)
+
+    assert calls[0] == (process.pid, signal.SIGTERM)
 
 
 def test_create_simulation_video_compresses_frames_and_removes_raw_frames(monkeypatch, tmp_path):
