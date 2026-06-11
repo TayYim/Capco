@@ -16,7 +16,8 @@ import {
 import { motion } from 'framer-motion'
 import toast from 'react-hot-toast'
 import { apiClient } from '../services/api'
-import type { ExperimentConfig, ExperimentData, RewardFunctionConfig, SearchMethodConfig } from '../types'
+import { getWebSocketBaseUrl } from '../services/endpoints'
+import type { ExperimentConfig, ExperimentData, ProgressInfo, RewardFunctionConfig, SearchMethodConfig } from '../types'
 import { AGENT_OPTIONS } from '../types/experiment'
 import { LogViewer } from '../components/common/LogViewer'
 import { RewardChart } from '../components/common/RewardChart'
@@ -84,6 +85,69 @@ const FALLBACK_REWARD_OPTIONS: RewardFunctionConfig[] = [
   { name: 'custom', description: 'User-defined formula', parameters: {}, parameter_ranges: {}, variables: ['collision_flag', 'min_ttc', 'distance', 'ego_velocity'], is_default: false, is_active: true },
 ]
 
+function maxNumber(current: number | undefined | null, incoming: number | undefined | null): number {
+  return Math.max(current ?? 0, incoming ?? 0)
+}
+
+function maxOptionalNumber(
+  current: number | undefined | null,
+  incoming: number | undefined | null,
+): number | undefined {
+  if (current === null || current === undefined) {
+    return incoming ?? undefined
+  }
+  if (incoming === null || incoming === undefined) {
+    return current
+  }
+  return Math.max(current, incoming)
+}
+
+function minReward(current: number | undefined | null, incoming: number | undefined | null): number | undefined {
+  if (current === null || current === undefined) {
+    return incoming ?? undefined
+  }
+  if (incoming === null || incoming === undefined) {
+    return current
+  }
+  return Math.min(current, incoming)
+}
+
+function mergeProgress(current: ProgressInfo | undefined, incoming: ProgressInfo | undefined): ProgressInfo | undefined {
+  if (!current) {
+    return incoming
+  }
+  if (!incoming) {
+    return current
+  }
+
+  const currentHistory = current.reward_history || []
+  const incomingHistory = incoming.reward_history || []
+  const keepCurrentHistory = currentHistory.length > incomingHistory.length
+
+  return {
+    ...incoming,
+    current_iteration: maxNumber(current.current_iteration, incoming.current_iteration),
+    total_iterations: maxNumber(current.total_iterations, incoming.total_iterations),
+    scenarios_executed: maxNumber(current.scenarios_executed, incoming.scenarios_executed),
+    total_scenarios: maxNumber(current.total_scenarios, incoming.total_scenarios),
+    scenarios_this_iteration: maxNumber(current.scenarios_this_iteration, incoming.scenarios_this_iteration),
+    best_reward: minReward(current.best_reward, incoming.best_reward),
+    collision_found: Boolean(current.collision_found || incoming.collision_found),
+    elapsed_time: maxOptionalNumber(current.elapsed_time, incoming.elapsed_time),
+    estimated_remaining: incoming.estimated_remaining ?? current.estimated_remaining,
+    recent_rewards: keepCurrentHistory ? current.recent_rewards : incoming.recent_rewards,
+    reward_history: keepCurrentHistory ? currentHistory : incomingHistory,
+    population_size: incoming.population_size ?? current.population_size,
+  }
+}
+
+function mergeExperimentProgress(current: ExperimentData | undefined, incoming: ExperimentData): ExperimentData {
+  return {
+    ...incoming,
+    progress: mergeProgress(current?.progress, incoming.progress),
+  }
+}
+
 export function ExperimentPage() {
   const { id } = useParams<{ id: string }>()
   const navigate = useNavigate()
@@ -103,7 +167,11 @@ export function ExperimentPage() {
   // Fetch existing experiment if editing
   const { data: experiment, isLoading: experimentLoading } = useQuery({
     queryKey: ['experiment', id],
-    queryFn: () => apiClient.getExperiment(id!),
+    queryFn: async () => {
+      const fetched = await apiClient.getExperiment(id!)
+      const current = queryClient.getQueryData<ExperimentData>(['experiment', id])
+      return mergeExperimentProgress(current, fetched)
+    },
     enabled: isEditing,
     refetchInterval: (query) => {
       // Use utility function to determine polling interval
@@ -119,6 +187,43 @@ export function ExperimentPage() {
       return 10000 // Default fallback
     },
   })
+
+  useEffect(() => {
+    if (!id || experiment?.status !== 'running') {
+      return
+    }
+
+    const socket = new WebSocket(`${getWebSocketBaseUrl(import.meta.env.VITE_API_BASE_URL)}/ws/progress/${id}`)
+
+    socket.onmessage = (event) => {
+      try {
+        const message = JSON.parse(event.data)
+        if (message.type !== 'progress' || !message.data) {
+          return
+        }
+
+        queryClient.setQueryData<ExperimentData>(['experiment', id], (current) => {
+          if (!current) {
+            return current
+          }
+
+          return mergeExperimentProgress(current, {
+            ...current,
+            progress: {
+              ...(current.progress || {}),
+              ...message.data,
+            },
+          } as ExperimentData)
+        })
+      } catch (error) {
+        console.warn('Failed to parse progress websocket message', error)
+      }
+    }
+
+    return () => {
+      socket.close()
+    }
+  }, [id, experiment?.status, queryClient])
 
   // Fetch route files
   const { data: routeFiles } = useQuery({

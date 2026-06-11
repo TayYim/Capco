@@ -129,6 +129,28 @@ def _write_three_iteration_outputs(output_dir: Path, method: str):
     (output_dir / "simulation.mp4").write_bytes(b"combined")
 
 
+def _record(
+    *,
+    experiment_id: str = "reloaded-exp",
+    output_directory: str | None = None,
+    search_method: str = "sa",
+    num_iterations: int = 3,
+    status: str = "completed",
+):
+    return SimpleNamespace(
+        id=experiment_id,
+        search_method=search_method,
+        num_iterations=num_iterations,
+        current_iteration=3,
+        scenarios_executed=3,
+        scenarios_this_iteration=1,
+        status=status,
+        best_reward=0.1,
+        collision_found=False,
+        output_directory=output_directory,
+    )
+
+
 def test_successful_partial_results_do_not_fabricate_complete_progress(service, monkeypatch):
     async def scenario():
         experiment = await service.create_experiment(_config(num_iterations=3))
@@ -171,6 +193,177 @@ def test_successful_partial_results_do_not_fabricate_complete_progress(service, 
         assert status.progress.scenarios_executed == 1
         assert status.progress.total_scenarios == 3
         assert status.progress.current_iteration < status.progress.total_iterations
+
+    asyncio.run(scenario())
+
+
+def test_database_progress_reconstruction_loads_reward_history_from_search_history(service, tmp_path):
+    output_dir = tmp_path / "experiment_reloaded"
+    output_dir.mkdir()
+    (output_dir / "search_history.csv").write_text(
+        "iteration,method,reward,collision_flag,min_ttc,distance,speed\n"
+        "1,sa,0.3,False,4.0,20.0,1.0\n"
+        "2,sa,inf,False,3.5,18.0,2.0\n"
+        "3,sa,0.1,False,3.0,16.0,3.0\n",
+        encoding="utf-8",
+    )
+
+    progress = service._create_progress_from_database_record(
+        _record(output_directory=str(output_dir))
+    )
+
+    assert progress["reward_history"] == [
+        {"scenario_number": 1, "reward": 0.3, "iteration": 1},
+        {"scenario_number": 3, "reward": 0.1, "iteration": 3},
+    ]
+    assert progress["recent_rewards"] == [0.3, 0.1]
+    assert progress["best_reward"] == 0.1
+
+
+def test_database_progress_reconstruction_does_not_fabricate_rewards_from_runtime_results_csv(service, tmp_path):
+    output_dir = tmp_path / "experiment_reloaded_runtime_csv"
+    output_dir.mkdir()
+    (output_dir / "experiment_results.csv").write_text(
+        "run_number,collision_flag,min_ttc,distance,leaderboard_success,valid_result\n"
+        "1,False,4.0,20.0,True,True\n"
+        "2,False,3.5,18.0,True,True\n",
+        encoding="utf-8",
+    )
+
+    progress = service._create_progress_from_database_record(
+        _record(output_directory=str(output_dir))
+    )
+
+    assert progress["reward_history"] == []
+    assert progress["recent_rewards"] == []
+    assert progress["best_reward"] == 0.1
+
+
+def test_reconcile_progress_from_result_files_rebuilds_reward_chart_without_stdout(service):
+    async def scenario():
+        experiment = await service.create_experiment(
+            _config(
+                name="Reconcile Rewards",
+                search_method=SearchMethodEnum.SA,
+                num_iterations=3,
+            )
+        )
+        output_dir = Path(experiment.output_directory)
+        _write_three_iteration_outputs(output_dir, "sa")
+
+        service.experiment_status[experiment.id]["progress"]["reward_history"] = []
+        service.experiment_status[experiment.id]["progress"]["recent_rewards"] = []
+        service.experiment_status[experiment.id]["progress"]["best_reward"] = None
+
+        await service._reconcile_progress_from_result_files(experiment.id, [output_dir])
+
+        status = await service.get_experiment(experiment.id)
+        assert [
+            (point.scenario_number, point.reward, point.iteration)
+            for point in status.progress.reward_history
+        ] == [
+            (1, 0.3, 1),
+            (2, 0.2, 2),
+            (3, 0.1, 3),
+        ]
+        assert status.progress.recent_rewards == [0.3, 0.2, 0.1]
+        assert status.progress.best_reward == 0.1
+
+    asyncio.run(scenario())
+
+
+def test_reconcile_progress_from_result_files_replaces_stale_reward_chart(service):
+    async def scenario():
+        experiment = await service.create_experiment(
+            _config(
+                name="Reconcile Stale Rewards",
+                search_method=SearchMethodEnum.SA,
+                num_iterations=3,
+            )
+        )
+        output_dir = Path(experiment.output_directory)
+        _write_three_iteration_outputs(output_dir, "sa")
+
+        service.experiment_status[experiment.id]["progress"].update(
+            {
+                "best_reward": 9.0,
+                "recent_rewards": [9.0, 8.0, 7.0],
+                "reward_history": [
+                    {"scenario_number": 1, "reward": 9.0, "iteration": 1},
+                    {"scenario_number": 2, "reward": 8.0, "iteration": 2},
+                    {"scenario_number": 3, "reward": 7.0, "iteration": 3},
+                ],
+            }
+        )
+
+        await service._reconcile_progress_from_result_files(experiment.id, [output_dir])
+
+        status = await service.get_experiment(experiment.id)
+        assert [
+            (point.scenario_number, point.reward, point.iteration)
+            for point in status.progress.reward_history
+        ] == [
+            (1, 0.3, 1),
+            (2, 0.2, 2),
+            (3, 0.1, 3),
+        ]
+        assert status.progress.recent_rewards == [0.3, 0.2, 0.1]
+        assert status.progress.best_reward == 0.1
+
+    asyncio.run(scenario())
+
+
+def test_runtime_heartbeat_merge_preserves_parsed_reward_progress(service):
+    async def scenario():
+        experiment = await service.create_experiment(_config("Heartbeat Merge"))
+        service.experiment_status[experiment.id]["progress"].update(
+            {
+                "current_iteration": 2,
+                "best_reward": 0.25,
+                "recent_rewards": [0.4, 0.25],
+                "reward_history": [
+                    {"scenario_number": 1, "reward": 0.4, "iteration": 1},
+                    {"scenario_number": 2, "reward": 0.25, "iteration": 2},
+                ],
+            }
+        )
+
+        await service._merge_runtime_heartbeat_progress(experiment.id, elapsed_time=12.5)
+
+        progress = service.experiment_status[experiment.id]["progress"]
+        assert progress["elapsed_time"] == 12.5
+        assert progress["current_iteration"] == 2
+        assert progress["best_reward"] == 0.25
+        assert progress["recent_rewards"] == [0.4, 0.25]
+        assert progress["reward_history"] == [
+            {"scenario_number": 1, "reward": 0.4, "iteration": 1},
+            {"scenario_number": 2, "reward": 0.25, "iteration": 2},
+        ]
+
+    asyncio.run(scenario())
+
+
+def test_parse_progress_broadcasts_progress_websocket_updates(service, monkeypatch):
+    async def scenario():
+        experiment = await service.create_experiment(_config("Progress Broadcast"))
+        broadcasts = []
+
+        async def fake_broadcast_progress_update(experiment_id, progress_data):
+            broadcasts.append((experiment_id, progress_data.copy()))
+
+        monkeypatch.setattr(
+            experiment_service_module,
+            "broadcast_progress_update",
+            fake_broadcast_progress_update,
+            raising=False,
+        )
+
+        await service._parse_progress_info(experiment.id, "[Progress] Reward: 0.250000")
+
+        assert broadcasts
+        assert broadcasts[-1][0] == experiment.id
+        assert broadcasts[-1][1]["best_reward"] == 0.25
+        assert broadcasts[-1][1]["reward_history"][-1]["reward"] == 0.25
 
     asyncio.run(scenario())
 

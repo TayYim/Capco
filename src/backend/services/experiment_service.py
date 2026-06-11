@@ -97,12 +97,15 @@ def validate_experiment_name(name: str) -> tuple[bool, str]:
 
     return True, ""
 
-# Import WebSocket broadcasting for real-time logs
+# Import WebSocket broadcasting for real-time logs and progress
 try:
-    from api.websockets.console_logs import broadcast_log_message
+    from api.websockets.console_logs import broadcast_log_message, broadcast_progress_update
 except ImportError:
     # Fallback if WebSocket module not available
     async def broadcast_log_message(experiment_id: str, message: str, level: str = "INFO"):
+        pass
+
+    async def broadcast_progress_update(experiment_id: str, progress_data: dict):
         pass
 
 from models.experiment import (
@@ -333,7 +336,7 @@ class ExperimentService:
             logger.info(f"Reconstructed progress for completed experiment {getattr(record, 'id', 'unknown')}: "
                        f"iteration {current_iteration}/{num_iterations}, scenarios {scenarios_executed}/{total_scenarios}")
 
-        return {
+        progress = {
             "current_iteration": current_iteration,
             "total_iterations": num_iterations,
             "scenarios_executed": scenarios_executed,
@@ -348,6 +351,75 @@ class ExperimentService:
             "search_method": search_method,
             "population_size": population_size if search_method in POPULATION_SEARCH_METHODS else None
         }
+        self._merge_reward_history_into_progress(
+            progress,
+            self._load_reward_history_from_result_files([
+                Path(getattr(record, "output_directory", "")) if getattr(record, "output_directory", None) else None
+            ]),
+        )
+        return progress
+
+    def _parse_int_field(self, value: Any, fallback: int) -> int:
+        try:
+            return int(float(value))
+        except (TypeError, ValueError):
+            return fallback
+
+    def _load_reward_history_from_result_files(self, directories: List[Optional[Path]]) -> List[Dict[str, Any]]:
+        """Rebuild chart points from durable optimizer history."""
+        for directory in directories:
+            if not directory or not directory.exists():
+                continue
+
+            candidate = directory / "search_history.csv"
+            if not candidate.exists():
+                continue
+
+            reward_history: List[Dict[str, Any]] = []
+            try:
+                with candidate.open("r", newline="", encoding="utf-8", errors="replace") as f:
+                    reader = csv.DictReader(f)
+                    for row_index, row in enumerate(reader, start=1):
+                        reward = sanitize_float_value(row.get("reward"))
+                        if reward is None:
+                            continue
+
+                        iteration = self._parse_int_field(row.get("iteration"), row_index)
+
+                        reward_history.append({
+                            "scenario_number": row_index,
+                            "reward": reward,
+                            "iteration": iteration,
+                        })
+            except Exception as e:
+                logger.warning(f"Failed to load reward history from {candidate}: {e}")
+                continue
+
+            if reward_history:
+                return reward_history
+
+        return []
+
+    def _merge_reward_history_into_progress(
+        self,
+        progress: Dict[str, Any],
+        reward_history: List[Dict[str, Any]],
+    ) -> None:
+        if not reward_history:
+            return
+
+        progress["reward_history"] = reward_history[-1000:]
+        rewards = [
+            point["reward"]
+            for point in reward_history
+            if sanitize_float_value(point.get("reward")) is not None
+        ]
+        if rewards:
+            progress["recent_rewards"] = rewards[-10:]
+            best_reward = min(rewards)
+            current_best = sanitize_float_value(progress.get("best_reward"))
+            if current_best is None or best_reward < current_best:
+                progress["best_reward"] = best_reward
 
     def _load_experiments_from_database(self):
         """Load existing experiments from database to preserve history across restarts."""
@@ -1119,9 +1191,6 @@ class ExperimentService:
             logger.info(f"Subprocess started for experiment {experiment_id} with PID {process.pid}")
 
             # Update progress periodically by reading output
-            best_reward = None
-            collision_found = False
-            current_iteration = 0
             start_time = time.time()
             last_output_time = start_time
 
@@ -1157,24 +1226,10 @@ class ExperimentService:
                         logger.warning(f"Experiment {experiment_id} appears inactive (no output for 10 minutes)")
                         # Don't terminate yet, just warn
 
-                    # Update progress if we have monitoring info
-                    if experiment_id in self.experiment_status and self.experiment_status[experiment_id] is not None:
-                        if ("progress" not in self.experiment_status[experiment_id] or
-                            self.experiment_status[experiment_id]["progress"] is None):
-                            self.experiment_status[experiment_id]["progress"] = {}
-
-                        elapsed_time = current_time - start_time
-                        total_iterations = self.experiment_status[experiment_id]["config"].get("num_iterations", 10)
-
-                        self.experiment_status[experiment_id]["progress"].update({
-                            "current_iteration": current_iteration,
-                            "total_iterations": total_iterations,
-                            "best_reward": best_reward,
-                            "collision_found": collision_found,
-                            "elapsed_time": elapsed_time,
-                            "estimated_remaining": None,
-                            "recent_rewards": []
-                        })
+                    await self._merge_runtime_heartbeat_progress(
+                        experiment_id,
+                        elapsed_time=current_time - start_time,
+                    )
 
             # Wait for output tasks to complete
             if stdout_task:
@@ -1415,6 +1470,48 @@ class ExperimentService:
             except Exception:
                 pass
 
+    async def _merge_runtime_heartbeat_progress(self, experiment_id: str, elapsed_time: float) -> None:
+        """Merge monitor heartbeat data without overwriting parsed result progress."""
+        if experiment_id not in self.experiment_status or self.experiment_status[experiment_id] is None:
+            return
+
+        if experiment_id not in self._status_locks:
+            self._status_locks[experiment_id] = asyncio.Lock()
+
+        async with self._status_locks[experiment_id]:
+            status_dict = self.experiment_status.get(experiment_id)
+            if not status_dict:
+                return
+
+            config = status_dict.get("config") or {}
+            progress = status_dict.get("progress")
+            if progress is None:
+                search_method = config.get("search_method", "random")
+                num_iterations = config.get("num_iterations", 10)
+                population_size = self._get_population_size_from_config(config)
+                progress = {
+                    "current_iteration": 0,
+                    "total_iterations": num_iterations,
+                    "scenarios_executed": 0,
+                    "total_scenarios": self._calculate_total_scenarios(search_method, num_iterations, population_size),
+                    "scenarios_this_iteration": 0,
+                    "best_reward": None,
+                    "collision_found": False,
+                    "elapsed_time": None,
+                    "estimated_remaining": None,
+                    "recent_rewards": [],
+                    "reward_history": [],
+                    "search_method": search_method,
+                    "population_size": population_size if search_method in POPULATION_SEARCH_METHODS else None,
+                }
+                status_dict["progress"] = progress
+
+            progress["elapsed_time"] = elapsed_time
+            progress.setdefault("estimated_remaining", None)
+            progress.setdefault("total_iterations", config.get("num_iterations", 10))
+            progress.setdefault("recent_rewards", [])
+            progress.setdefault("reward_history", [])
+
     async def _parse_progress_info(self, experiment_id: str, line_str: str):
         """Parse progress information from [Progress] prefixed logs."""
         try:
@@ -1448,6 +1545,7 @@ class ExperimentService:
             if experiment_id not in self._status_locks:
                 self._status_locks[experiment_id] = asyncio.Lock()
 
+            progress_snapshot = None
             async with self._status_locks[experiment_id]:
                 # Initialize progress structure if needed
                 if ("progress" not in self.experiment_status[experiment_id] or
@@ -1682,6 +1780,10 @@ class ExperimentService:
                                    f"best_reward {progress.get('best_reward')}")
                     except Exception as e:
                         logger.warning(f"Failed to update database for progress: {e}")
+                    progress_snapshot = progress.copy()
+
+            if progress_snapshot is not None:
+                await broadcast_progress_update(experiment_id, progress_snapshot)
 
         except Exception as e:
             logger.debug(f"Could not parse progress from line: {line_str} - {e}")
@@ -1782,6 +1884,7 @@ class ExperimentService:
         if row_count is None:
             return
 
+        reward_history = self._load_reward_history_from_result_files(directories)
         scenarios_executed = self._clamp_count(row_count, upper=total_scenarios)
         current_iteration = self._iteration_from_completed_scenarios(
             search_method,
@@ -1813,6 +1916,7 @@ class ExperimentService:
                 "search_method": search_method,
                 "population_size": population_size if search_method in POPULATION_SEARCH_METHODS else None,
             })
+            self._merge_reward_history_into_progress(progress, reward_history)
             status_dict["progress"] = progress
             logger.info(
                 "Reconciled progress for %s from result rows: scenarios %s/%s",

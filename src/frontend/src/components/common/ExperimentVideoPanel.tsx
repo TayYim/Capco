@@ -10,6 +10,15 @@ interface ExperimentVideoPanelProps {
   experimentStatus: ExperimentStatus
 }
 
+const DOWNLOADABLE_FALLBACK_VIDEO_FILENAMES = new Set([
+  'simulation.mp4',
+  'experiment.mp4',
+  'clip.mp4',
+  'simulation.webm',
+  'experiment.webm',
+  'clip.webm',
+])
+
 function resolveStreamUrl(streamUrl?: string | null): string | null {
   if (!streamUrl) {
     return null
@@ -35,6 +44,10 @@ function isNotFoundError(error: unknown): boolean {
 function isPlayableVideoFile(file: FileInfo): boolean {
   const name = file.name.toLowerCase()
   return name.endsWith('.mp4') || name.endsWith('.webm')
+}
+
+function isDownloadableFallbackVideoFile(file: FileInfo): boolean {
+  return isPlayableVideoFile(file) && DOWNLOADABLE_FALLBACK_VIDEO_FILENAMES.has(file.name.toLowerCase())
 }
 
 function waitingVideoInfo(experimentStatus: ExperimentStatus): ExperimentVideo {
@@ -71,40 +84,47 @@ async function getExperimentVideoWithFallback(
     }
   }
 
+  let legacyVideo: ExperimentVideo | null = null
   try {
-    return [await apiClient.getExperimentVideo(experimentId, { suppressToast: true })]
+    legacyVideo = await apiClient.getExperimentVideo(experimentId, { suppressToast: true })
+    if (legacyVideo.available) {
+      return [legacyVideo]
+    }
   } catch (error) {
     if (!isNotFoundError(error)) {
       throw error
     }
-
-    try {
-      const files = await apiClient.listExperimentFiles(experimentId, { suppressToast: true })
-      const videoFiles = files.filter(isPlayableVideoFile)
-      if (videoFiles.length > 0) {
-        return videoFiles.map((videoFile) => ({
-          available: true,
-          status: 'ready',
-          artifact_id: videoFile.name,
-          label: videoFile.name,
-          iteration: null,
-          run_number: null,
-          filename: videoFile.name,
-          size: videoFile.size,
-          modified: videoFile.modified,
-          mime_type: videoFile.type,
-          stream_url: `/api/results/download/${experimentId}/${encodeURIComponent(videoFile.name)}`,
-          message: null,
-        }))
-      }
-    } catch (filesError) {
-      if (!isNotFoundError(filesError) || experimentStatus !== 'running') {
-        throw filesError
-      }
-    }
-
-    return [waitingVideoInfo(experimentStatus)]
   }
+
+  try {
+    const files = await apiClient.listExperimentFiles(experimentId, { suppressToast: true })
+    const videoFiles = files.filter(isDownloadableFallbackVideoFile)
+    if (videoFiles.length > 0) {
+      return videoFiles.map((videoFile) => ({
+        available: true,
+        status: 'ready',
+        artifact_id: videoFile.name,
+        label: videoFile.name,
+        iteration: null,
+        run_number: null,
+        filename: videoFile.name,
+        size: videoFile.size,
+        modified: videoFile.modified,
+        mime_type: videoFile.type,
+        stream_url: `/api/results/download/${experimentId}/${encodeURIComponent(videoFile.name)}`,
+        message: null,
+      }))
+    }
+  } catch (filesError) {
+    if (legacyVideo) {
+      return [legacyVideo]
+    }
+    if (!isNotFoundError(filesError)) {
+      throw filesError
+    }
+  }
+
+  return [legacyVideo || waitingVideoInfo(experimentStatus)]
 }
 
 export function ExperimentVideoPanel({ experimentId, experimentStatus }: ExperimentVideoPanelProps) {

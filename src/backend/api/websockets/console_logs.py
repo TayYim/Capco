@@ -359,7 +359,13 @@ async def broadcast_progress_update(experiment_id: str, progress_data: dict):
     Called by the experiment service to send progress updates
     to connected WebSocket clients.
     """
-    await manager.broadcast_progress(progress_data, experiment_id)
+    message = {
+        "type": "progress",
+        "experiment_id": experiment_id,
+        "data": progress_data,
+        "timestamp": asyncio.get_event_loop().time()
+    }
+    await manager.send_message(message, f"{experiment_id}_progress")
 
 
 async def broadcast_log_message(experiment_id: str, message: str, level: str = "INFO"):

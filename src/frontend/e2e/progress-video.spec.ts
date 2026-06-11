@@ -134,6 +134,84 @@ test('progress and video states use completed work and current backend host', as
   expect(backendHttpRequests.every((url) => new URL(url).hostname === pageHost)).toBe(true)
 })
 
+test('running reward chart updates from progress websocket messages', async ({ page }) => {
+  let experimentRequests = 0
+
+  await page.routeWebSocket('**/ws/console/progress-video-exp', (websocket) => {
+    websocket.send(JSON.stringify({ type: 'log', message: 'Progress fixture connected' }))
+  })
+
+  await page.routeWebSocket('**/ws/progress/progress-video-exp', (websocket) => {
+    websocket.send(JSON.stringify({ type: 'connection', status: 'connected' }))
+    setTimeout(() => {
+      websocket.send(JSON.stringify({
+        type: 'progress',
+        data: {
+          ...partialFinalIterationExperiment.progress,
+          current_iteration: 3,
+          scenarios_executed: 3,
+          best_reward: 0.1,
+          recent_rewards: [0.3, 0.2, 0.1],
+          reward_history: [
+            { scenario_number: 1, iteration: 1, reward: 0.3 },
+            { scenario_number: 2, iteration: 2, reward: 0.2 },
+            { scenario_number: 3, iteration: 3, reward: 0.1 },
+          ],
+        },
+      }))
+    }, 100)
+  })
+
+  await page.route('**:8089/**', async (route) => {
+    const url = new URL(route.request().url())
+
+    if (url.pathname === '/api/experiments/progress-video-exp') {
+      experimentRequests += 1
+      await route.fulfill({ json: partialFinalIterationExperiment })
+      return
+    }
+
+    if (url.pathname === '/api/experiments/progress-video-exp/logs') {
+      await route.fulfill({ json: { logs: [] } })
+      return
+    }
+
+    if (url.pathname === '/api/results/video/progress-video-exp') {
+      await route.fulfill({
+        json: {
+          available: false,
+          status: 'running',
+          filename: null,
+          size: null,
+          modified: null,
+          mime_type: null,
+          stream_url: null,
+          message: 'Simulation video will appear when a compressed artifact is available.',
+        },
+      })
+      return
+    }
+
+    if (url.pathname === '/api/results/video/progress-video-exp/artifacts') {
+      await route.fulfill({ json: [] })
+      return
+    }
+
+    await route.fulfill({ status: 404, json: { detail: `Unhandled E2E route: ${url.pathname}` } })
+  })
+
+  await page.goto('/experiment/progress-video-exp')
+
+  await expect(page.getByText('Waiting for reward data...')).toBeVisible()
+  await expect(page.getByText('Best', { exact: true })).toBeVisible()
+  await expect(page.getByText('0.100').first()).toBeVisible()
+  await expect(page.getByText('3/4').first()).toBeVisible()
+
+  await expect.poll(() => experimentRequests).toBeGreaterThan(1)
+  await expect(page.getByText('0.100').first()).toBeVisible()
+  await expect(page.getByText('3/4').first()).toBeVisible()
+})
+
 test('near-complete progress stays below 100 percent until all planned scenarios finish', async ({ page }) => {
   await page.routeWebSocket('**/ws/console/progress-video-exp', (websocket) => {
     websocket.send(JSON.stringify({ type: 'log', message: 'Progress fixture connected' }))
@@ -481,6 +559,226 @@ test('missing video metadata route falls back to completed video artifact files'
 
   await video.evaluate((element: HTMLVideoElement) => element.load())
   await expect.poll(() => downloadRequests.length).toBeGreaterThan(0)
+})
+
+test('unavailable video metadata still falls back to completed video artifact files', async ({ page }) => {
+  const downloadRequests: string[] = []
+
+  await page.routeWebSocket('**/ws/console/progress-video-exp', (websocket) => {
+    websocket.send(JSON.stringify({ type: 'log', message: 'Progress fixture connected' }))
+  })
+
+  await page.route('**:8089/**', async (route) => {
+    const url = new URL(route.request().url())
+
+    if (url.pathname === '/api/experiments/progress-video-exp') {
+      await route.fulfill({
+        json: {
+          ...partialFinalIterationExperiment,
+          status: 'completed',
+          progress: {
+            ...partialFinalIterationExperiment.progress,
+            scenarios_executed: 2,
+            total_scenarios: 2,
+          },
+          completed_at: '2026-06-09T00:02:00',
+        },
+      })
+      return
+    }
+
+    if (url.pathname === '/api/experiments/progress-video-exp/logs') {
+      await route.fulfill({ json: { logs: [] } })
+      return
+    }
+
+    if (url.pathname === '/api/results/video/progress-video-exp/artifacts') {
+      await route.fulfill({ json: [] })
+      return
+    }
+
+    if (url.pathname === '/api/results/video/progress-video-exp') {
+      await route.fulfill({
+        json: {
+          available: false,
+          status: 'missing',
+          filename: null,
+          size: null,
+          modified: null,
+          mime_type: null,
+          stream_url: null,
+          message: 'No browser-playable simulation video artifact is available for this experiment.',
+        },
+      })
+      return
+    }
+
+    if (url.pathname === '/api/results/files/progress-video-exp') {
+      await route.fulfill({
+        json: [
+          {
+            name: 'simulation.mp4',
+            size: 9097412,
+            modified: '2026-06-09T00:02:00',
+            type: 'video/mp4',
+          },
+        ],
+      })
+      return
+    }
+
+    if (url.pathname === '/api/results/download/progress-video-exp/simulation.mp4') {
+      downloadRequests.push(route.request().url())
+      await route.fulfill({
+        status: 200,
+        headers: {
+          'Content-Type': 'video/mp4',
+          'Content-Length': '1',
+        },
+        body: Buffer.from([0]),
+      })
+      return
+    }
+
+    await route.fulfill({ status: 404, json: { detail: `Unhandled E2E route: ${url.pathname}` } })
+  })
+
+  await page.goto('/experiment/progress-video-exp')
+
+  await expect(page.getByText('No browser-playable simulation video artifact is available for this experiment.')).toHaveCount(0)
+  const video = page.locator('video[aria-label="Simulation video"]')
+  await expect(video).toBeVisible()
+
+  await video.evaluate((element: HTMLVideoElement) => element.load())
+  await expect.poll(() => downloadRequests.length).toBeGreaterThan(0)
+})
+
+test('unavailable video metadata ignores nested per-run basenames in generic file fallback', async ({ page }) => {
+  await page.routeWebSocket('**/ws/console/progress-video-exp', (websocket) => {
+    websocket.send(JSON.stringify({ type: 'log', message: 'Progress fixture connected' }))
+  })
+
+  await page.route('**:8089/**', async (route) => {
+    const url = new URL(route.request().url())
+
+    if (url.pathname === '/api/experiments/progress-video-exp') {
+      await route.fulfill({
+        json: {
+          ...partialFinalIterationExperiment,
+          status: 'completed',
+          completed_at: '2026-06-09T00:02:00',
+        },
+      })
+      return
+    }
+
+    if (url.pathname === '/api/experiments/progress-video-exp/logs') {
+      await route.fulfill({ json: { logs: [] } })
+      return
+    }
+
+    if (url.pathname === '/api/results/video/progress-video-exp/artifacts') {
+      await route.fulfill({ json: [] })
+      return
+    }
+
+    if (url.pathname === '/api/results/video/progress-video-exp') {
+      await route.fulfill({
+        json: {
+          available: false,
+          status: 'missing',
+          filename: null,
+          size: null,
+          modified: null,
+          mime_type: null,
+          stream_url: null,
+          message: 'No browser-playable simulation video artifact is available for this experiment.',
+        },
+      })
+      return
+    }
+
+    if (url.pathname === '/api/results/files/progress-video-exp') {
+      await route.fulfill({
+        json: [
+          {
+            name: 'run_0001.mp4',
+            size: 1000,
+            modified: '2026-06-09T00:02:00',
+            type: 'video/mp4',
+          },
+        ],
+      })
+      return
+    }
+
+    await route.fulfill({ status: 404, json: { detail: `Unhandled E2E route: ${url.pathname}` } })
+  })
+
+  await page.goto('/experiment/progress-video-exp')
+
+  await expect(page.locator('video[aria-label="Simulation video"]')).toHaveCount(0)
+  await expect(page.getByText('No browser-playable simulation video artifact is available for this experiment.')).toBeVisible()
+})
+
+test('unavailable video metadata keeps legacy message when file listing fails', async ({ page }) => {
+  await page.routeWebSocket('**/ws/console/progress-video-exp', (websocket) => {
+    websocket.send(JSON.stringify({ type: 'log', message: 'Progress fixture connected' }))
+  })
+
+  await page.route('**:8089/**', async (route) => {
+    const url = new URL(route.request().url())
+
+    if (url.pathname === '/api/experiments/progress-video-exp') {
+      await route.fulfill({
+        json: {
+          ...partialFinalIterationExperiment,
+          status: 'completed',
+          completed_at: '2026-06-09T00:02:00',
+        },
+      })
+      return
+    }
+
+    if (url.pathname === '/api/experiments/progress-video-exp/logs') {
+      await route.fulfill({ json: { logs: [] } })
+      return
+    }
+
+    if (url.pathname === '/api/results/video/progress-video-exp/artifacts') {
+      await route.fulfill({ json: [] })
+      return
+    }
+
+    if (url.pathname === '/api/results/video/progress-video-exp') {
+      await route.fulfill({
+        json: {
+          available: false,
+          status: 'missing',
+          filename: null,
+          size: null,
+          modified: null,
+          mime_type: null,
+          stream_url: null,
+          message: 'No browser-playable simulation video artifact is available for this experiment.',
+        },
+      })
+      return
+    }
+
+    if (url.pathname === '/api/results/files/progress-video-exp') {
+      await route.fulfill({ status: 500, json: { detail: 'file listing failed' } })
+      return
+    }
+
+    await route.fulfill({ status: 404, json: { detail: `Unhandled E2E route: ${url.pathname}` } })
+  })
+
+  await page.goto('/experiment/progress-video-exp')
+
+  await expect(page.getByText('Unable to load simulation video metadata.')).toHaveCount(0)
+  await expect(page.locator('video[aria-label="Simulation video"]')).toHaveCount(0)
+  await expect(page.getByText('No browser-playable simulation video artifact is available for this experiment.')).toBeVisible()
 })
 
 test('ready video uses a stream URL on the current backend host', async ({ page }) => {
