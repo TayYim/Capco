@@ -8,6 +8,7 @@ and configuration validation.
 import yaml
 import json
 import sys
+import time
 from pathlib import Path
 from typing import List, Optional, Dict, Any, Tuple
 import logging
@@ -27,6 +28,25 @@ from utils import check_apollo_availability
 
 settings = get_settings()
 logger = logging.getLogger(__name__)
+SERVER_START_MONOTONIC = time.monotonic()
+
+
+def _active_experiment_count() -> int:
+    try:
+        from services.experiment_service import get_experiment_service
+
+        experiment_service = get_experiment_service()
+        active = getattr(experiment_service, "active_experiments", {})
+        count = 0
+        for task in active.values():
+            done = getattr(task, "done", None)
+            if callable(done) and done():
+                continue
+            count += 1
+        return count
+    except Exception as e:
+        logger.debug(f"Could not count active experiments: {e}")
+        return 0
 
 
 class ParameterService:
@@ -37,7 +57,7 @@ class ParameterService:
         self.parameter_ranges_file = self.config_dir / "parameter_ranges.yaml"
         self._cached_ranges: Optional[Dict[str, Any]] = None
         self._cache_timestamp: Optional[datetime] = None
-        
+
         # Initialize parameter ranges if not exists
         self._ensure_parameter_ranges_file()
     
@@ -445,156 +465,206 @@ class ParameterService:
             logger.error(f"Error exporting parameter ranges: {e}")
             raise
     
+    def _get_search_method_configs(self) -> List[SearchMethodConfig]:
+        """Return search method metadata used by the frontend and validation UI."""
+        search_methods = [
+            SearchMethodConfig(
+                name="random",
+                label="Random Search",
+                description="Random baseline that samples one parameter set per iteration.",
+                default_parameters={"iterations": 10},
+                parameter_ranges={"iterations": (1, 1000)},
+                is_available=True,
+                requires_library=None,
+            ),
+            SearchMethodConfig(
+                name="de",
+                label="Differential Evolution",
+                description="Population-based global optimization using mutation and crossover. Runs iterations * population_size simulations.",
+                default_parameters={"de_pop_size": 20, "de_mutation": 0.8, "de_recombination": 0.7},
+                parameter_ranges={"de_pop_size": (4, 200), "de_mutation": (0.0, 2.0), "de_recombination": (0.0, 1.0)},
+                is_available=True,
+                requires_library=None,
+            ),
+            SearchMethodConfig(
+                name="sa",
+                label="Simulated Annealing",
+                description="Single-trajectory stochastic search that accepts worse moves according to a cooling schedule.",
+                default_parameters={"sa_initial_temperature": 5.0, "sa_cooling_rate": 0.85, "sa_step_scale": 0.2},
+                parameter_ranges={"sa_initial_temperature": (0.1, 100.0), "sa_cooling_rate": (0.1, 0.99), "sa_step_scale": (0.01, 1.0)},
+                is_available=True,
+                requires_library=None,
+            ),
+            SearchMethodConfig(
+                name="bo",
+                label="Bayesian Optimization",
+                description="Dependency-free RBF surrogate search with an uncertainty-weighted acquisition score.",
+                default_parameters={"bo_initial_samples": 3, "bo_candidate_pool": 64, "bo_exploration": 1.0},
+                parameter_ranges={"bo_initial_samples": (1, 50), "bo_candidate_pool": (8, 1000), "bo_exploration": (0.0, 10.0)},
+                is_available=True,
+                requires_library=None,
+            ),
+        ]
+
+        sko_available = False
+        try:
+            import importlib.util
+
+            spec = importlib.util.find_spec("sko")
+            sko_available = spec is not None
+        except Exception:
+            sko_available = False
+
+        if sko_available:
+            search_methods.extend([
+                SearchMethodConfig(
+                    name="pso",
+                    label="Particle Swarm Optimization",
+                    description="Particle Swarm Optimization",
+                    default_parameters={"pso_pop_size": 20, "pso_w": 0.8, "pso_c1": 0.5, "pso_c2": 0.5},
+                    parameter_ranges={"pso_pop_size": (5, 100), "pso_w": (0.1, 2.0), "pso_c1": (0.1, 2.0), "pso_c2": (0.1, 2.0)},
+                    is_available=True,
+                    requires_library=None,
+                ),
+                SearchMethodConfig(
+                    name="ga",
+                    label="Genetic Algorithm",
+                    description="Genetic Algorithm",
+                    default_parameters={"ga_pop_size": 50, "ga_prob_mut": 0.1},
+                    parameter_ranges={"ga_pop_size": (10, 200), "ga_prob_mut": (0.01, 0.5)},
+                    is_available=True,
+                    requires_library=None,
+                ),
+            ])
+        else:
+            search_methods.extend([
+                SearchMethodConfig(
+                    name="pso",
+                    label="Particle Swarm Optimization",
+                    description="Particle Swarm Optimization",
+                    default_parameters={},
+                    parameter_ranges={},
+                    is_available=False,
+                    requires_library="scikit-opt",
+                ),
+                SearchMethodConfig(
+                    name="ga",
+                    label="Genetic Algorithm",
+                    description="Genetic Algorithm",
+                    default_parameters={},
+                    parameter_ranges={},
+                    is_available=False,
+                    requires_library="scikit-opt",
+                ),
+            ])
+
+        return search_methods
+
+    def _get_reward_function_configs(self) -> List[RewardFunctionConfig]:
+        """Return reward metadata used by the frontend detail/config panels."""
+        variables = [
+            "collision_flag",
+            "min_ttc",
+            "distance",
+            "ego_velocity",
+            "npc_velocity",
+            "simulation_exit_code",
+            "valid_result",
+            "run_number",
+        ]
+        return [
+            RewardFunctionConfig(
+                name="collision",
+                description="Binary collision detection.",
+                parameters={},
+                formula="0 if collision_flag else 1",
+                pseudocode="return 0 for collision, otherwise 1",
+                variables=["collision_flag"],
+                is_default=False,
+                is_active=True,
+            ),
+            RewardFunctionConfig(
+                name="distance",
+                description="Prioritizes closer encounters.",
+                parameters={},
+                formula="0 if collision_flag else distance",
+                pseudocode="collision returns 0; valid distance returns distance; otherwise penalty",
+                variables=["collision_flag", "distance"],
+                is_default=False,
+                is_active=True,
+            ),
+            RewardFunctionConfig(
+                name="safety_margin",
+                description="Combines normalized TTC and distance safety margin.",
+                parameters={},
+                formula="1 / (min(min_ttc / 5, distance / 50) + 0.1)",
+                pseudocode="normalize TTC and distance, take the smaller margin, convert to reward",
+                variables=["collision_flag", "min_ttc", "distance"],
+                is_default=False,
+                is_active=True,
+            ),
+            RewardFunctionConfig(
+                name="ttc",
+                description="Time to collision based reward.",
+                parameters={},
+                formula="0 if collision_flag else min_ttc",
+                pseudocode="collision returns 0; positive TTC returns min_ttc; otherwise penalty",
+                variables=["collision_flag", "min_ttc"],
+                is_default=True,
+                is_active=True,
+            ),
+            RewardFunctionConfig(
+                name="ttc_div_dist",
+                description="TTC divided by distance metric.",
+                parameters={},
+                formula="min_ttc / distance",
+                pseudocode="collision returns 0; use TTC/distance when both are valid",
+                variables=["collision_flag", "min_ttc", "distance"],
+                is_default=False,
+                is_active=True,
+            ),
+            RewardFunctionConfig(
+                name="weighted_multi",
+                description="Weighted combination of TTC, distance, and ego velocity.",
+                parameters={"ttc_weight": 0.5, "distance_weight": 0.3, "velocity_weight": 0.2},
+                parameter_ranges={"ttc_weight": (0.0, 5.0), "distance_weight": (0.0, 5.0), "velocity_weight": (0.0, 5.0)},
+                formula="ttc_weight*min_ttc + distance_weight*distance + velocity_weight/(ego_velocity + 1)",
+                pseudocode="compute configured weighted components for available metrics and sum them",
+                variables=["collision_flag", "min_ttc", "distance", "ego_velocity"],
+                is_default=False,
+                is_active=True,
+            ),
+            RewardFunctionConfig(
+                name="custom",
+                description="User-defined arithmetic formula over experiment variables.",
+                parameters={"formula": "min_ttc + distance * 0.1"},
+                formula="user supplied expression",
+                pseudocode="evaluate a validated arithmetic expression using listed variables",
+                variables=variables,
+                is_default=False,
+                is_active=True,
+            ),
+        ]
+
     async def get_system_info(self) -> SystemInfo:
         """
         Get comprehensive system information.
-        
+
         Returns:
             System information including available methods and status
         """
         try:
-            # Get search methods
-            search_methods = []
-            
-            # Random search (always available)
-            search_methods.append(SearchMethodConfig(
-                name="random",
-                description="Random search baseline",
-                default_parameters={"iterations": 10},
-                parameter_ranges={"iterations": (1, 1000)},
-                is_available=True,
-                requires_library=None
-            ))
-            
-            # Check for scikit-opt (handle multiprocessing context issues)
-            sko_available = False
-            try:
-                import importlib.util
-                spec = importlib.util.find_spec("sko")
-                sko_available = spec is not None
-            except Exception:
-                sko_available = False
-            
-            if sko_available:
-                search_methods.extend([
-                    SearchMethodConfig(
-                        name="pso",
-                        description="Particle Swarm Optimization",
-                        default_parameters={
-                            "pop_size": 20,
-                            "w": 0.8,
-                            "c1": 0.5,
-                            "c2": 0.5
-                        },
-                        parameter_ranges={
-                            "pop_size": (5, 100),
-                            "w": (0.1, 2.0),
-                            "c1": (0.1, 2.0),
-                            "c2": (0.1, 2.0)
-                        },
-                        is_available=True,
-                        requires_library=None
-                    ),
-                    SearchMethodConfig(
-                        name="ga",
-                        description="Genetic Algorithm",
-                        default_parameters={
-                            "pop_size": 50,
-                            "prob_mut": 0.1
-                        },
-                        parameter_ranges={
-                            "pop_size": (10, 200),
-                            "prob_mut": (0.01, 0.5)
-                        },
-                        is_available=True,
-                        requires_library=None
-                    )
-                ])
-            else:
-                search_methods.extend([
-                    SearchMethodConfig(
-                        name="pso",
-                        description="Particle Swarm Optimization",
-                        default_parameters={},
-                        parameter_ranges={},
-                        is_available=False,
-                        requires_library="scikit-opt"
-                    ),
-                    SearchMethodConfig(
-                        name="ga",
-                        description="Genetic Algorithm",
-                        default_parameters={},
-                        parameter_ranges={},
-                        is_available=False,
-                        requires_library="scikit-opt"
-                    )
-                ])
-            
-            # Get reward functions
-            reward_functions = [
-                RewardFunctionConfig(
-                    name="collision",
-                    description="Binary collision detection (0 if collision, 1 if no collision)",
-                    parameters={},
-                    is_default=False,
-                    is_active=True
-                ),
-                RewardFunctionConfig(
-                    name="distance",
-                    description="Minimum distance between vehicles",
-                    parameters={},
-                    is_default=False,
-                    is_active=True
-                ),
-                RewardFunctionConfig(
-                    name="safety_margin",
-                    description="Safety margin based on distance and velocity",
-                    parameters={},
-                    is_default=False,
-                    is_active=True
-                ),
-                RewardFunctionConfig(
-                    name="ttc",
-                    description="Time to collision (TTC) based reward",
-                    parameters={},
-                    is_default=True,
-                    is_active=True
-                ),
-                RewardFunctionConfig(
-                    name="ttc_div_dist",
-                    description="TTC divided by distance metric",
-                    parameters={},
-                    is_default=False,
-                    is_active=True
-                ),
-                RewardFunctionConfig(
-                    name="weighted_multi",
-                    description="Weighted combination of multiple metrics",
-                    parameters={
-                        "collision_weight": 1.0,
-                        "ttc_weight": 0.5,
-                        "distance_weight": 0.3
-                    },
-                    is_default=False,
-                    is_active=True
-                )
-            ]
-            
             # Get system status
             system_status = await self.get_configuration_status()
-            
-            # Calculate uptime (placeholder)
-            uptime = 0.0  # This would be calculated from server start time
-            
-            # Count active experiments (placeholder)
-            active_experiments = 0  # This would come from experiment service
+            uptime = max(0.0, time.monotonic() - SERVER_START_MONOTONIC)
+            active_experiments = _active_experiment_count()
             
             return SystemInfo(
                 version="1.0.0",
                 carla_version=None,  # Would be detected from CARLA installation
                 python_version=f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}",
-                available_search_methods=search_methods,
-                available_reward_functions=reward_functions,
+                available_search_methods=self._get_search_method_configs(),
+                available_reward_functions=self._get_reward_function_configs(),
                 system_status=system_status,
                 uptime=uptime,
                 active_experiments=active_experiments
@@ -777,4 +847,4 @@ def get_parameter_service() -> ParameterService:
     global _parameter_service
     if _parameter_service is None:
         _parameter_service = ParameterService()
-    return _parameter_service 
+    return _parameter_service

@@ -17,6 +17,12 @@ from modules.common_msgs.localization_msgs.localization_pb2 import LocalizationE
 from modules.common_msgs.transform_msgs.transform_pb2 import TransformStamped, TransformStampeds
 
 
+from actor.control_policy import (
+    apply_low_speed_throttle_floor,
+    convert_steering_target_to_carla,
+    get_env_float,
+    get_steering_target_sign,
+)
 from utils import transforms as trans
 
 
@@ -31,6 +37,7 @@ class EgoVehicle:
         # self.right_turn_ratio = 0.85  # Right turn amplitude correction
         self.restart_control_flag = False
         self.linear_velocity = Point3D()
+        self.control_command_count = 0
 
         self.vehicle_chassis_writer = self.node.create_writer("/apollo/canbus/chassis",
                                                               Chassis,
@@ -80,7 +87,10 @@ class EgoVehicle:
         vehicle_chassis.speed_mps = self._get_vehicle_speed_abs(self.ego_vehicle)
         vehicle_chassis.throttle_percentage = self.ego_vehicle.get_control().throttle * 100.0
         vehicle_chassis.brake_percentage = self.ego_vehicle.get_control().brake * 100.0
-        vehicle_chassis.steering_percentage = -self.ego_vehicle.get_control().steer * 100.0
+        steering_target_sign = get_steering_target_sign()
+        vehicle_chassis.steering_percentage = (
+            steering_target_sign * self.ego_vehicle.get_control().steer * 100.0
+        )
         vehicle_chassis.parking_brake = self.ego_vehicle.get_control().hand_brake
         vehicle_chassis.driving_mode = Chassis.DrivingMode.COMPLETE_AUTO_DRIVE
         self.vehicle_chassis_writer.write(vehicle_chassis)
@@ -161,11 +171,11 @@ class EgoVehicle:
         localization_estimate.pose.angular_velocity_vrf.y = enu_angular_velocity[0, 1]
         localization_estimate.pose.angular_velocity_vrf.z = enu_angular_velocity[0, 2]
 
-        localization_estimate.pose.euler_angles.x = transform.rotation.roll / 180 * math.pi
-        localization_estimate.pose.euler_angles.y = transform.rotation.pitch / 180 * math.pi
-        localization_estimate.pose.euler_angles.z = transform.rotation.yaw / 180 * math.pi
+        localization_estimate.pose.euler_angles.x = roll
+        localization_estimate.pose.euler_angles.y = pitch
+        localization_estimate.pose.euler_angles.z = yaw
 
-        localization_estimate.pose.heading = math.radians(-transform.rotation.yaw)
+        localization_estimate.pose.heading = trans.carla_rotation_to_cyber_heading(transform.rotation)
         self.vehicle_pose_writer.write(localization_estimate)
 
     def update(self):
@@ -196,15 +206,54 @@ class EgoVehicle:
         vehicle_control = VehicleControl()
         vehicle_control.throttle = cyber_vehicle_control.throttle / 100.0
         vehicle_control.brake = cyber_vehicle_control.brake / 100.0
+        floor_applied = False
+        destination_distance_m = self._distance_to_destination()
+        planning_age_sec = self._seconds_since_last_planning()
+        planning_has_points = bool(getattr(self.node, "_last_planning_has_points", False))
+        vehicle_control.throttle, floor_applied = apply_low_speed_throttle_floor(
+            throttle=vehicle_control.throttle,
+            brake=vehicle_control.brake,
+            speed_mps=self._get_vehicle_speed_abs(self.ego_vehicle),
+            destination_distance_m=destination_distance_m,
+            planning_age_sec=planning_age_sec,
+            planning_has_points=planning_has_points,
+            floor=get_env_float(
+                "CAPCO_APOLLO_LOW_SPEED_THROTTLE_FLOOR",
+                0.0,
+                minimum=0.0,
+                maximum=1.0,
+            ),
+            speed_threshold_mps=get_env_float(
+                "CAPCO_APOLLO_LOW_SPEED_THRESHOLD_MPS",
+                0.2,
+                minimum=0.0,
+            ),
+            min_destination_distance_m=get_env_float(
+                "CAPCO_APOLLO_LOW_SPEED_MIN_DESTINATION_DISTANCE_M",
+                15.0,
+                minimum=0.0,
+            ),
+            max_planning_age_sec=get_env_float(
+                "CAPCO_APOLLO_LOW_SPEED_MAX_PLANNING_AGE_SEC",
+                1.0,
+                minimum=0.0,
+            ),
+        )
         # rate = cyber_vehicle_control.steering_rate / 100.0
 
-        if cyber_vehicle_control.steering_target < 0:
-            cyber_vehicle_control.steering_target = cyber_vehicle_control.steering_target * self.right_turn_ratio
-
-        else:
-            cyber_vehicle_control.steering_target = cyber_vehicle_control.steering_target * self.left_turn_ratio
-
-        vehicle_control.steer = -cyber_vehicle_control.steering_target / 100.0
+        steering_target_sign = get_steering_target_sign()
+        vehicle_control.steer, adjusted_steering_target = convert_steering_target_to_carla(
+            steering_target=cyber_vehicle_control.steering_target,
+            steering_target_sign=steering_target_sign,
+            left_turn_ratio=self.left_turn_ratio,
+            right_turn_ratio=self.right_turn_ratio,
+            max_abs_steer=get_env_float(
+                "CAPCO_APOLLO_MAX_ABS_STEER",
+                1.0,
+                minimum=0.0,
+                maximum=1.0,
+            ),
+        )
         vehicle_control.hand_brake = cyber_vehicle_control.parking_brake
         vehicle_control.reverse = cyber_vehicle_control.gear_location == Chassis.GearPosition.GEAR_REVERSE
 
@@ -239,6 +288,18 @@ class EgoVehicle:
         # self.node.log.info(f"vehicle_control: throttle-{vehicle_control.throttle}, brake-{vehicle_control.brake}")
         self.ego_vehicle.apply_control(vehicle_control)
         self.node.control_queue.append(vehicle_control)
+        self.control_command_count += 1
+        if self.control_command_count <= 5 or self.control_command_count % 50 == 0:
+            self.node.log.info(
+                "Apollo control applied: "
+                f"count={self.control_command_count} "
+                f"apollo=(thr={cyber_vehicle_control.throttle:.3f}, brake={cyber_vehicle_control.brake:.3f}, "
+                f"steer={adjusted_steering_target:.3f}) "
+                f"carla=(thr={vehicle_control.throttle:.3f}, brake={vehicle_control.brake:.3f}, "
+                f"steer={vehicle_control.steer:.3f}) "
+                f"low_speed_floor={floor_applied} "
+                f"status={status}"
+            )
 
     
     def apply_control(self, vehicle_control):
@@ -262,3 +323,15 @@ class EgoVehicle:
         self.linear_velocity.x = self.ego_vehicle.get_velocity().x
         self.linear_velocity.y = -self.ego_vehicle.get_velocity().y
         self.linear_velocity.z = self.ego_vehicle.get_velocity().z
+
+    def _distance_to_destination(self):
+        dest_trans = getattr(self.node, "dest_trans", None)
+        if dest_trans is None:
+            return None
+        return self.ego_vehicle.get_transform().location.distance(dest_trans.location)
+
+    def _seconds_since_last_planning(self):
+        getter = getattr(self.node, "_seconds_since_last_planning", None)
+        if getter is None:
+            return None
+        return getter()

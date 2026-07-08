@@ -1,24 +1,23 @@
-import React, { useState } from 'react'
+import { useState } from 'react'
+import type { ReactNode } from 'react'
 import { Link, useLocation } from 'react-router-dom'
-import { 
-  HomeIcon, 
-  BeakerIcon, 
-  ClockIcon, 
+import {
+  HomeIcon,
+  BeakerIcon,
+  ClockIcon,
   CogIcon,
   ChartBarIcon,
-  DocumentIcon,
-  BellIcon,
-  UserIcon,
   Bars3Icon,
   XMarkIcon
 } from '@heroicons/react/24/outline'
 import { motion, AnimatePresence } from 'framer-motion'
 import { useQuery } from '@tanstack/react-query'
 import { apiClient } from '../../services/api'
+import { formatDurationSeconds } from '../../utils/timeFormat'
 import clsx from 'clsx'
 
 interface LayoutProps {
-  children: React.ReactNode
+  children: ReactNode
 }
 
 const navigation = [
@@ -31,6 +30,7 @@ const navigation = [
 export function Layout({ children }: LayoutProps) {
   const [sidebarOpen, setSidebarOpen] = useState(false)
   const location = useLocation()
+  const isExperimentDetail = /^\/experiment\/[^/]+\/?$/.test(location.pathname)
 
   // Fetch system health status
   const { data: healthData } = useQuery({
@@ -101,21 +101,21 @@ export function Layout({ children }: LayoutProps) {
           >
             <Bars3Icon className="h-6 w-6" />
           </button>
-          
+
           <div className="flex-1 px-4 flex justify-between items-center">
             <div className="flex-1 flex">
               <h1 className="text-2xl font-semibold text-gray-900 dark:text-white">
                 CARLA Scenario Fuzzing
               </h1>
             </div>
-            
+
             <div className="ml-4 flex items-center md:ml-6 space-x-4">
               {/* System Status */}
               <div className="flex items-center space-x-2">
                 <div className={clsx(
                   'w-2 h-2 rounded-full',
-                  healthData?.status === 'healthy' 
-                    ? 'bg-green-400' 
+                  healthData?.status === 'healthy'
+                    ? 'bg-green-400'
                     : 'bg-red-400'
                 )} />
                 <span className="text-sm text-gray-500 dark:text-gray-400">
@@ -154,17 +154,21 @@ export function Layout({ children }: LayoutProps) {
             CapCo
           </span>
         </div>
-        
+
         <div className="mt-5 flex-grow flex flex-col">
           <nav className="flex-1 px-2 space-y-1">
             {navigation.map((item) => {
-              const isActive = location.pathname === item.href || 
-                (item.href !== '/' && location.pathname.startsWith(item.href))
-              
+              const isActive = item.href === '/'
+                ? location.pathname === '/'
+                : item.href === '/experiment'
+                  ? location.pathname === '/experiment'
+                  : location.pathname === item.href || location.pathname.startsWith(`${item.href}/`)
+
               return (
                 <Link
                   key={item.name}
                   to={item.href}
+                  aria-current={isActive ? 'page' : undefined}
                   className={clsx(
                     isActive
                       ? 'bg-indigo-100 border-indigo-500 text-indigo-700 dark:bg-indigo-900 dark:text-indigo-100'
@@ -184,6 +188,17 @@ export function Layout({ children }: LayoutProps) {
                 </Link>
               )
             })}
+
+            {isExperimentDetail && (
+              <Link
+                to={`${location.pathname}${location.search}`}
+                aria-current="page"
+                className="group flex items-center px-2 py-2 text-sm font-medium border-l-4 bg-indigo-100 border-indigo-500 text-indigo-700 dark:bg-indigo-900 dark:text-indigo-100 transition-colors duration-200"
+              >
+                <ChartBarIcon className="mr-3 flex-shrink-0 h-6 w-6 text-indigo-500 dark:text-indigo-300" />
+                Experiment Details
+              </Link>
+            )}
           </nav>
 
           {/* System info at bottom */}
@@ -194,7 +209,7 @@ export function Layout({ children }: LayoutProps) {
                 {systemInfo.carla_version && (
                   <div>CARLA: {systemInfo.carla_version}</div>
                 )}
-                <div>Uptime: {Math.round(systemInfo.uptime / 3600)}h</div>
+                <div>Uptime: {formatDurationSeconds(systemInfo.uptime)}</div>
               </div>
             </div>
           )}
@@ -202,4 +217,4 @@ export function Layout({ children }: LayoutProps) {
       </div>
     )
   }
-} 
+}

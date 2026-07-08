@@ -7,7 +7,6 @@ fuzzing experiments.
 
 from typing import List, Optional, Dict, Any
 from fastapi import APIRouter, Depends, HTTPException, status, BackgroundTasks, Query
-from fastapi.responses import FileResponse
 
 from models.experiment import (
     ExperimentCreate,
@@ -17,74 +16,96 @@ from models.experiment import (
     ExperimentUpdate
 )
 from models.api import PaginatedResponse
+from core.config import get_settings
 from services.experiment_service import ExperimentService, get_experiment_service
 # Simple inline log reading functionality to avoid import issues
 import aiofiles
 from pathlib import Path
-import re
+
+
+def _configured_output_base() -> Path:
+    settings = get_settings()
+    output_base = Path(settings.output_dir)
+    if not output_base.is_absolute():
+        output_base = Path(settings.project_root) / output_base
+    return output_base
+
+
+def _resolve_output_directory(output_directory: str | None) -> Optional[Path]:
+    if not output_directory:
+        return None
+
+    output_path = Path(output_directory)
+    if not output_path.is_absolute():
+        output_path = Path(get_settings().project_root) / output_path
+    return output_path
+
+
+def _detect_log_level(line: str) -> str:
+    level = "INFO"
+    line_lower = line.lower()
+    if any(word in line_lower for word in ["error", "failed", "exception"]):
+        level = "ERROR"
+    elif any(word in line_lower for word in ["warning", "warn"]):
+        level = "WARNING"
+    elif any(word in line_lower for word in ["collision", "found"]):
+        level = "SUCCESS"
+    return level
+
+
+async def _find_experiment_log_file(
+    experiment_id: str,
+    experiment_service: ExperimentService | None = None,
+) -> Optional[Path]:
+    output_base = _configured_output_base()
+    candidate_paths: list[Path] = []
+
+    if experiment_service:
+        try:
+            experiment = await experiment_service.get_experiment(experiment_id)
+            output_directory = _resolve_output_directory(
+                experiment.output_directory if experiment else None
+            )
+            if output_directory:
+                candidate_paths.extend([
+                    output_directory / "fuzzing.log",
+                    output_directory / "experiment.log",
+                    output_directory / "output.log",
+                ])
+        except Exception:
+            pass
+
+    candidate_paths.extend([
+        output_base / f"experiment_{experiment_id}" / "fuzzing.log",
+        output_base / experiment_id / "fuzzing.log",
+    ])
+
+    for candidate in candidate_paths:
+        if candidate.exists():
+            return candidate
+
+    return None
 
 async def get_experiment_logs_simple(experiment_id: str, lines: int = 100, experiment_service = None):
     """Simple function to get experiment logs without complex imports."""
     try:
-        # Try to find log files for the experiment
-        output_base = Path("../..") / "output" 
-        possible_log_paths = [
-            output_base / f"experiment_{experiment_id}" / "fuzzing.log",
-            output_base / experiment_id / "fuzzing.log",
-        ]
-        
-        # Also search for fuzzing directories that might contain logs
-        import glob
-        fuzzing_patterns = [
-            output_base / "fuzzing_*" / "fuzzing.log",
-        ]
-        
-        log_file = None
-        
-        # First try direct experiment directories
-        for pattern in possible_log_paths:
-            if pattern.exists():
-                log_file = pattern
-                break
-        
-        # For completed experiments, try to find logs in fuzzing directories
-        if not log_file and experiment_service:
-            try:
-                experiment = await experiment_service.get_experiment(experiment_id)
-                if experiment and experiment.status in ["completed", "failed"]:
-                    # Get the most recent fuzzing directory with logs
-                    fuzzing_logs = list(output_base.glob("fuzzing_*/fuzzing.log"))
-                    if fuzzing_logs:
-                        # Sort by modification time and find the most recent
-                        log_file = max(fuzzing_logs, key=lambda f: f.stat().st_mtime)
-            except Exception:
-                pass  # If anything fails, just return empty logs
-        
+        log_file = await _find_experiment_log_file(experiment_id, experiment_service)
+
         if not log_file:
             return []  # No log file found for this specific experiment
-        
+
         # Read recent lines from log file
         logs = []
         if log_file.exists():
             async with aiofiles.open(log_file, 'r', encoding='utf-8', errors='replace') as f:
                 all_lines = await f.readlines()
                 start_index = max(0, len(all_lines) - lines)
-                
+
                 for line in all_lines[start_index:]:
                     line = line.strip()
                     if line:
-                        # Simple log level detection based on content
-                        level = "INFO"  # Default to INFO
-                        line_lower = line.lower()
-                        if any(word in line_lower for word in ["error", "failed", "exception"]):
-                            level = "ERROR"
-                        elif any(word in line_lower for word in ["warning", "warn"]):
-                            level = "WARNING"
-                        elif any(word in line_lower for word in ["collision", "found"]):
-                            level = "SUCCESS"
-                        
-                        logs.append((line, level))
-        
+                        logs.append((line, _detect_log_level(line)))
+
         return logs
     except Exception as e:
         return [("Error reading logs: " + str(e), "ERROR")]
@@ -101,7 +122,7 @@ async def create_experiment(
 ) -> ExperimentStatus:
     """
     Create a new fuzzing experiment.
-    
+
     Creates a new experiment with the specified configuration.
     Optionally starts the experiment immediately if start_immediately is True.
     """
@@ -109,15 +130,15 @@ async def create_experiment(
         experiment = await experiment_service.create_experiment(
             config=request.config
         )
-        
+
         if request.start_immediately:
             background_tasks.add_task(
                 experiment_service.start_experiment,
                 experiment.id
             )
-        
+
         return experiment
-        
+
     except ValueError as e:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -140,7 +161,7 @@ async def list_experiments(
 ) -> List[ExperimentListItem]:
     """
     List experiments with optional filtering.
-    
+
     Returns a paginated list of experiments with optional filters
     for status and search method.
     """
@@ -152,7 +173,7 @@ async def list_experiments(
             search_method=search_method
         )
         return experiments
-    
+
     except Exception as e:
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -166,31 +187,31 @@ async def get_experiments_stats(
 ) -> Dict[str, Any]:
     """
     Get experiment statistics and summary.
-    
+
     Returns overall statistics about experiments.
     """
     try:
         experiments = await experiment_service.list_experiments(limit=1000)
-        
+
         total_experiments = len(experiments)
         status_counts = {}
         method_counts = {}
         recent_experiments = 0
-        
+
         from datetime import datetime, timedelta
         recent_cutoff = datetime.utcnow() - timedelta(days=7)
-        
+
         for exp in experiments:
             # Count by status
             status_counts[exp.status] = status_counts.get(exp.status, 0) + 1
-            
+
             # Count by method
             method_counts[exp.search_method] = method_counts.get(exp.search_method, 0) + 1
-            
+
             # Count recent experiments
             if exp.created_at > recent_cutoff:
                 recent_experiments += 1
-        
+
         return {
             "total_experiments": total_experiments,
             "recent_experiments": recent_experiments,
@@ -199,7 +220,7 @@ async def get_experiments_stats(
             "success_rate": 0.0,  # Placeholder
             "average_duration": 0.0  # Placeholder
         }
-        
+
     except Exception as e:
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -213,21 +234,21 @@ async def get_experiments_summary(
 ) -> Dict[str, Any]:
     """
     Get experiment summary for dashboard.
-    
+
     Returns summary information for the experiments dashboard.
     """
     try:
         experiments = await experiment_service.list_experiments(limit=100)
-        
+
         # Calculate summary stats
         total = len(experiments)
         running = sum(1 for exp in experiments if exp.status == "running")
         completed = sum(1 for exp in experiments if exp.status == "completed")
         failed = sum(1 for exp in experiments if exp.status == "failed")
-        
+
         # Recent activity (last 5 experiments)
         recent_experiments = experiments[:5] if experiments else []
-        
+
         return {
             "total_experiments": total,
             "running_experiments": running,
@@ -244,7 +265,7 @@ async def get_experiments_summary(
                 for exp in recent_experiments
             ]
         }
-        
+
     except Exception as e:
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -260,7 +281,7 @@ async def get_experiments_count(
 ) -> Dict[str, int]:
     """
     Get count of experiments with optional filtering.
-    
+
     Returns the count of experiments matching the specified filters.
     """
     try:
@@ -269,9 +290,9 @@ async def get_experiments_count(
             status_filter=status_filter,
             search_method=search_method
         )
-        
+
         return {"count": len(experiments)}
-        
+
     except Exception as e:
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -285,23 +306,23 @@ async def get_experiments_status_counts(
 ) -> Dict[str, int]:
     """
     Get count of experiments by status.
-    
+
     Returns the number of experiments in each status.
     """
     try:
         experiments = await experiment_service.list_experiments(limit=10000)
-        
+
         status_counts = {}
         for exp in experiments:
             status_counts[exp.status] = status_counts.get(exp.status, 0) + 1
-        
+
         # Ensure all possible statuses are included
         for status_enum in ["created", "running", "completed", "failed", "stopped"]:
             if status_enum not in status_counts:
                 status_counts[status_enum] = 0
-        
+
         return status_counts
-        
+
     except Exception as e:
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -316,21 +337,21 @@ async def get_experiment(
 ) -> ExperimentStatus:
     """
     Get detailed information about a specific experiment.
-    
+
     Returns comprehensive experiment information including
     configuration, status, and results.
     """
     try:
         experiment = await experiment_service.get_experiment(experiment_id)
-        
+
         if not experiment:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail=f"Experiment {experiment_id} not found"
             )
-        
+
         return experiment
-        
+
     except HTTPException:
         raise
     except Exception as e:
@@ -348,21 +369,21 @@ async def update_experiment(
 ) -> ExperimentStatus:
     """
     Update experiment configuration or metadata.
-    
+
     Allows updating experiment settings and metadata.
     Running experiments cannot have their core configuration changed.
     """
     try:
         experiment = await experiment_service.update_experiment(experiment_id, update)
-        
+
         if not experiment:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail=f"Experiment {experiment_id} not found"
             )
-        
+
         return experiment
-        
+
     except ValueError as e:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -380,32 +401,21 @@ async def update_experiment(
 @router.post("/experiments/{experiment_id}/start", response_model=ExperimentStatus)
 async def start_experiment(
     experiment_id: str,
-    background_tasks: BackgroundTasks,
     experiment_service: ExperimentService = Depends(get_experiment_service)
 ) -> ExperimentStatus:
     """
     Start a fuzzing experiment.
-    
+
     Begins execution of the specified experiment in the background.
     Returns the updated experiment status.
     """
     try:
-        # Start experiment in background
-        background_tasks.add_task(
-            experiment_service.start_experiment,
-            experiment_id
-        )
-        
-        # Return updated status
-        experiment = await experiment_service.get_experiment(experiment_id)
-        if not experiment:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail=f"Experiment {experiment_id} not found"
-            )
-        
-        return experiment
-        
+        return await experiment_service.start_experiment(experiment_id)
+
+    except ValueError as e:
+        detail = str(e)
+        status_code = status.HTTP_404_NOT_FOUND if "not found" in detail else status.HTTP_409_CONFLICT
+        raise HTTPException(status_code=status_code, detail=detail)
     except HTTPException:
         raise
     except Exception as e:
@@ -422,21 +432,17 @@ async def stop_experiment(
 ) -> ExperimentStatus:
     """
     Stop a running fuzzing experiment.
-    
+
     Gracefully stops the specified experiment and returns
     the final status.
     """
     try:
-        status_info = await experiment_service.stop_experiment(experiment_id)
-        
-        if not status_info:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail=f"Experiment {experiment_id} not found"
-            )
-        
-        return status_info
-        
+        return await experiment_service.stop_experiment(experiment_id)
+
+    except ValueError as e:
+        detail = str(e)
+        status_code = status.HTTP_404_NOT_FOUND if "not found" in detail else status.HTTP_409_CONFLICT
+        raise HTTPException(status_code=status_code, detail=detail)
     except HTTPException:
         raise
     except Exception as e:
@@ -453,21 +459,21 @@ async def get_experiment_status(
 ) -> ExperimentStatus:
     """
     Get the current status of an experiment.
-    
+
     Returns real-time status information including progress,
     current iteration, and any errors.
     """
     try:
         experiment = await experiment_service.get_experiment(experiment_id)
-        
+
         if not experiment:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail=f"Experiment {experiment_id} not found"
             )
-        
+
         return experiment
-        
+
     except HTTPException:
         raise
     except Exception as e:
@@ -484,21 +490,21 @@ async def get_experiment_results(
 ) -> ExperimentResult:
     """
     Get experiment results and analysis.
-    
+
     Returns comprehensive results including statistics,
     best solutions, and performance metrics.
     """
     try:
         results = await experiment_service.get_experiment_results(experiment_id)
-        
+
         if not results:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail=f"Results for experiment {experiment_id} not found"
             )
-        
+
         return results
-        
+
     except HTTPException:
         raise
     except Exception as e:
@@ -516,7 +522,7 @@ async def get_experiment_logs(
 ) -> Dict[str, Any]:
     """
     Get experiment logs.
-    
+
     Returns recent log entries for the specified experiment.
     """
     try:
@@ -527,10 +533,10 @@ async def get_experiment_logs(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail=f"Experiment {experiment_id} not found"
             )
-        
+
         # Get recent logs using simple log reading
         log_entries = await get_experiment_logs_simple(experiment_id, lines, experiment_service)
-        
+
         # Format logs for response
         formatted_logs = []
         for log_line, log_level in log_entries:
@@ -539,14 +545,14 @@ async def get_experiment_logs(
                 "level": log_level,
                 "timestamp": None  # Simple implementation doesn't extract timestamps
             })
-        
+
         return {
             "experiment_id": experiment_id,
             "logs": formatted_logs,
             "lines_returned": len(formatted_logs),
             "total_lines_requested": lines
         }
-        
+
     except HTTPException:
         raise
     except Exception as e:
@@ -563,21 +569,21 @@ async def duplicate_experiment(
 ) -> ExperimentStatus:
     """
     Duplicate an existing experiment.
-    
+
     Creates a copy of the experiment with the same configuration
     but a new ID and reset status.
     """
     try:
         duplicated_experiment = await experiment_service.duplicate_experiment(experiment_id)
-        
+
         if not duplicated_experiment:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail=f"Experiment {experiment_id} not found"
             )
-        
+
         return duplicated_experiment
-        
+
     except HTTPException:
         raise
     except Exception as e:
@@ -594,25 +600,25 @@ async def delete_experiment(
 ) -> Dict[str, str]:
     """
     Delete an experiment and its associated data.
-    
+
     Permanently removes the experiment and all its data.
     Running experiments will be stopped first.
     """
     try:
         success = await experiment_service.delete_experiment(experiment_id)
-        
+
         if not success:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail=f"Experiment {experiment_id} not found"
             )
-        
+
         return {"message": f"Experiment {experiment_id} deleted successfully"}
-        
+
     except HTTPException:
         raise
     except Exception as e:
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"Failed to delete experiment: {str(e)}"
-        ) 
+        )

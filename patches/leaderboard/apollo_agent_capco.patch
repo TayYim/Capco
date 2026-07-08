@@ -1,0 +1,365 @@
+diff --git a/leaderboard/autoagents/apollo_agent.py b/leaderboard/autoagents/apollo_agent.py
+index 1ccf3c9..62fbf8d 100644
+--- a/leaderboard/autoagents/apollo_agent.py
++++ b/leaderboard/autoagents/apollo_agent.py
+@@ -16,6 +16,15 @@ from leaderboard.autoagents.autonomous_agent import AutonomousAgent, Track
+ import subprocess
+ import threading
+ import time
++import os
++import shlex
++import json
++import math
++
++
++DEFAULT_APOLLO_DESTINATION_EXTENSION_METERS = 5.0
++DEFAULT_APOLLO_ROUTE_WAYPOINT_SPACING_METERS = 40.0
++APOLLO_ROUTE_WAYPOINT_ENV = "CAPCO_APOLLO_ROUTE_WAYPOINTS_JSON"
+ 
+ 
+ def get_entry_point():
+@@ -31,30 +40,44 @@ class ApolloAgent(AutonomousAgent):
+     _route_assigned = False
+     _apollo_config = None
+     _apollo_config_loader = None
++    _bridge_process = None
++    _bridge_log_file = None
+     x = 0
+     y = 0
+     z = 0
+     yaw = 0
+     m = "Town04"
+ 
++    def _find_project_root(self):
++        """Find the CapCo project root from the mounted leaderboard agent path."""
++        from pathlib import Path
++
++        current_file = Path(__file__).resolve()
++        for parent in current_file.parents:
++            config_dir = parent / "config"
++            if (
++                (config_dir / "apollo_config.yaml").exists()
++                and (config_dir / "parameter_ranges.yaml").exists()
++                and (parent / "src" / "utils" / "apollo_config_loader.py").exists()
++            ):
++                return parent
++
++        raise FileNotFoundError("Unable to locate CapCo project root for Apollo config")
++
+     def _get_apollo_config(self):
+         """Get Apollo configuration, loading it on first access."""
+         if self._apollo_config is None:
+             try:
+                 # Import here to avoid circular imports and path issues
+                 import sys
+-                from pathlib import Path
+-                
+-                # Add src directory to path for imports
+-                current_file = Path(__file__).resolve()
+-                # Navigate to project root (leaderboard -> dependencies -> Carlo -> src)
+-                project_root = current_file.parent.parent.parent.parent.parent
++
++                project_root = self._find_project_root()
+                 src_path = project_root / "src"
+                 if str(src_path) not in sys.path:
+                     sys.path.insert(0, str(src_path))
+                 
+                 from utils.apollo_config_loader import get_apollo_config_loader
+-                loader = get_apollo_config_loader()
++                loader = get_apollo_config_loader(project_root / "config" / "apollo_config.yaml")
+                 container_name = loader.get_container_name()
+                 user_name = loader.get_user_name()
+                 self._apollo_config = {
+@@ -66,8 +89,8 @@ class ApolloAgent(AutonomousAgent):
+                 print(f"Failed to load Apollo configuration: {e}")
+                 print("Using default Apollo settings")
+                 self._apollo_config = {
+-                    'container_name': 'apollo_dev_tay',
+-                    'user_name': 'tay'
++                    'container_name': 'apollo_dev_capco_9_0',
++                    'user_name': 'root'
+                 }
+                 
+         return self._apollo_config
+@@ -94,6 +117,208 @@ class ApolloAgent(AutonomousAgent):
+         """Get Apollo kill script name."""
+         return "kill.sh"
+ 
++    def _get_log_path(self) -> str:
++        """Get the bridge launcher log path."""
++        return os.environ.get("CAPCO_APOLLO_AGENT_LOG", "/tmp/capco_apollo_agent.log")
++
++    def _get_destination_extension_meters(self) -> float:
++        """Apollo stops the vehicle front at destination; Leaderboard scores center."""
++        value = os.environ.get(
++            "CAPCO_APOLLO_DESTINATION_EXTENSION_METERS",
++            str(DEFAULT_APOLLO_DESTINATION_EXTENSION_METERS),
++        )
++        try:
++            return max(0.0, float(value))
++        except ValueError:
++            print(
++                "Invalid CAPCO_APOLLO_DESTINATION_EXTENSION_METERS="
++                f"{value!r}; using {DEFAULT_APOLLO_DESTINATION_EXTENSION_METERS}"
++            )
++            return DEFAULT_APOLLO_DESTINATION_EXTENSION_METERS
++
++    def _get_route_waypoint_spacing_meters(self) -> float:
++        value = os.environ.get(
++            "CAPCO_APOLLO_ROUTE_WAYPOINT_SPACING_METERS",
++            str(DEFAULT_APOLLO_ROUTE_WAYPOINT_SPACING_METERS),
++        )
++        try:
++            return max(0.0, float(value))
++        except ValueError:
++            print(
++                "Invalid CAPCO_APOLLO_ROUTE_WAYPOINT_SPACING_METERS="
++                f"{value!r}; using {DEFAULT_APOLLO_ROUTE_WAYPOINT_SPACING_METERS}"
++            )
++            return DEFAULT_APOLLO_ROUTE_WAYPOINT_SPACING_METERS
++
++    def _route_waypoint_host_path(self):
++        project_root = self._find_project_root()
++        return (
++            project_root
++            / "dependencies"
++            / "apollo_9"
++            / "modules"
++            / "apollo-bridge"
++            / "runtime_route_waypoints.json"
++        )
++
++    def _route_waypoint_container_path(self) -> str:
++        return "/apollo/modules/apollo-bridge/runtime_route_waypoints.json"
++
++    def _clear_route_waypoint_file(self):
++        os.environ.pop(APOLLO_ROUTE_WAYPOINT_ENV, None)
++        try:
++            waypoint_path = self._route_waypoint_host_path()
++            if waypoint_path.exists():
++                waypoint_path.unlink()
++        except OSError as exc:
++            print(f"Unable to remove Apollo route waypoint file: {exc}")
++
++    def _normalize_heading_radians(self, heading: float) -> float:
++        return math.atan2(math.sin(heading), math.cos(heading))
++
++    def _sample_two_point_route_waypoints(self, global_plan_world_coord, spacing_meters):
++        if len(global_plan_world_coord) != 2:
++            return []
++
++        start_location = global_plan_world_coord[0][0].location
++        destination_location = global_plan_world_coord[-1][0].location
++        total_distance = start_location.distance(destination_location)
++        if total_distance < spacing_meters * 1.5:
++            return []
++
++        delta_x = destination_location.x - start_location.x
++        delta_y = -(destination_location.y - start_location.y)
++        heading = self._normalize_heading_radians(math.atan2(delta_y, delta_x))
++
++        sampled = []
++        next_sample_distance = spacing_meters
++        while next_sample_distance < total_distance - spacing_meters * 0.5:
++            ratio = next_sample_distance / total_distance
++            location_x = start_location.x + (destination_location.x - start_location.x) * ratio
++            location_y = start_location.y + (destination_location.y - start_location.y) * ratio
++            sampled.append(
++                {
++                    "x": float(location_x),
++                    "y": float(-location_y),
++                    "heading": float(heading),
++                    "source_distance_m": round(next_sample_distance, 3),
++                }
++            )
++            next_sample_distance += spacing_meters
++        return sampled
++
++    def _sample_route_waypoints(self, global_plan_world_coord):
++        spacing_meters = self._get_route_waypoint_spacing_meters()
++        if spacing_meters <= 0 or len(global_plan_world_coord) < 2:
++            return []
++        if len(global_plan_world_coord) == 2:
++            return self._sample_two_point_route_waypoints(
++                global_plan_world_coord,
++                spacing_meters,
++            )
++
++        sampled = []
++        next_sample_distance = spacing_meters
++        traveled_distance = 0.0
++        previous_location = global_plan_world_coord[0][0].location
++        destination_location = global_plan_world_coord[-1][0].location
++
++        for transform, _road_option in global_plan_world_coord[1:-1]:
++            location = transform.location
++            segment_distance = previous_location.distance(location)
++            traveled_distance += segment_distance
++            previous_location = location
++
++            if traveled_distance < next_sample_distance:
++                continue
++            if location.distance(destination_location) < spacing_meters * 0.5:
++                continue
++
++            sampled.append(
++                {
++                    "x": float(location.x),
++                    "y": float(-location.y),
++                    "heading": float(
++                        self._normalize_heading_radians(
++                            math.radians(-transform.rotation.yaw)
++                        )
++                    ),
++                    "source_distance_m": round(traveled_distance, 3),
++                }
++            )
++            next_sample_distance += spacing_meters
++
++        return sampled
++
++    def _write_route_waypoint_file(self, global_plan_world_coord):
++        waypoints = self._sample_route_waypoints(global_plan_world_coord)
++        if not waypoints:
++            self._clear_route_waypoint_file()
++            print("Apollo intermediate route waypoints: none")
++            return
++
++        waypoint_path = self._route_waypoint_host_path()
++        waypoint_path.parent.mkdir(parents=True, exist_ok=True)
++        payload = {
++            "coordinate_frame": "apollo",
++            "spacing_meters": self._get_route_waypoint_spacing_meters(),
++            "waypoints": waypoints,
++        }
++        waypoint_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
++        os.environ[APOLLO_ROUTE_WAYPOINT_ENV] = self._route_waypoint_container_path()
++        print(
++            "Apollo intermediate route waypoints: "
++            f"count={len(waypoints)} file={waypoint_path}"
++        )
++
++    def _get_container_env_flags(self) -> str:
++        """Forward optional diagnostics into the Apollo bridge container."""
++        env_keys = (
++            "CAPCO_APOLLO_PERCEPTION_SWITCH",
++            "CAPCO_APOLLO_ENABLE_ROUTE_WAYPOINTS",
++            "CAPCO_APOLLO_ENABLE_LANE_FOLLOW_REISSUE",
++            "CAPCO_APOLLO_RESTART_ON_STALE_PLANNING",
++            "CAPCO_APOLLO_ASSUME_TRAFFIC_LIGHTS_GREEN",
++            "CAPCO_APOLLO_GREEN_TRAFFIC_LIGHT_IDS",
++            "CAPCO_APOLLO_PACE_BRIDGE_TICKS",
++            "CAPCO_APOLLO_LOW_SPEED_THROTTLE_FLOOR",
++            "CAPCO_APOLLO_LOW_SPEED_THRESHOLD_MPS",
++            "CAPCO_APOLLO_LOW_SPEED_MIN_DESTINATION_DISTANCE_M",
++            "CAPCO_APOLLO_LOW_SPEED_MAX_PLANNING_AGE_SEC",
++            "CAPCO_APOLLO_STEERING_TARGET_SIGN",
++            "CAPCO_APOLLO_MAX_ABS_STEER",
++            APOLLO_ROUTE_WAYPOINT_ENV,
++        )
++        flags = []
++        for key in env_keys:
++            if key in os.environ:
++                flags.extend(["-e", f"{key}={os.environ[key]}"])
++        return " ".join(shlex.quote(part) for part in flags)
++
++    def _launch_container_command(self, command: str, action: str):
++        """Launch a docker command and stream output to a file instead of unread pipes."""
++        env_flags = self._get_container_env_flags()
++        env_prefix = f"{env_flags} " if env_flags else ""
++        docker_exec_command = (
++            f"docker exec --user {self._get_container_user()} "
++            f"{env_prefix}-w {self._get_workdir()} {self._get_container_name()} {command}"
++        )
++        log_path = self._get_log_path()
++        print(f"Executing Apollo {action} command: {command}")
++        print(f"Docker exec command: {docker_exec_command}")
++        print(f"Apollo {action} log: {log_path}")
++
++        log_file = open(log_path, "a", encoding="utf-8")
++        log_file.write(f"\n[{time.strftime('%Y-%m-%d %H:%M:%S')}] {action}: {docker_exec_command}\n")
++        log_file.flush()
++        process = subprocess.Popen(
++            docker_exec_command,
++            shell=True,
++            stdout=log_file,
++            stderr=subprocess.STDOUT,
++        )
++        return process, log_file
++
+     def setup(self, path_to_conf_file):
+         """
+         Setup the agent parameters
+@@ -107,15 +330,7 @@ class ApolloAgent(AutonomousAgent):
+         # Execute the Apollo
+         start_script = self._get_start_script()
+         command = f"/bin/bash {start_script} -x {self.x} -y {self.y} -z {self.z} -yaw {self.yaw} -m {self.m}"
+-        docker_exec_command = f"docker exec --user {self._get_container_user()} -w {self._get_workdir()} {self._get_container_name()} {command}"
+-        print(f"Executing Apollo start command: {command}")
+-        print(f"Docker exec command: {docker_exec_command}")
+-        process = subprocess.Popen(
+-            docker_exec_command,
+-            shell=True,
+-            stdout=subprocess.PIPE,
+-            stderr=subprocess.PIPE,
+-        )
++        self._bridge_process, self._bridge_log_file = self._launch_container_command(command, "start")
+ 
+     def sensors(self):
+         """
+@@ -233,30 +448,39 @@ class ApolloAgent(AutonomousAgent):
+         print("Run destroy")
+         kill_script = self._get_kill_script()
+         command = f"/bin/bash {kill_script}"
+-        docker_exec_command = f"docker exec --user {self._get_container_user()} -w {self._get_workdir()} {self._get_container_name()} {command}"
+-        print(f"Executing Apollo kill command: {command}")
+-        print(f"Docker exec command: {docker_exec_command}")
+-        process = subprocess.Popen(
+-            docker_exec_command,
+-            shell=True,
+-            stdout=subprocess.PIPE,
+-            stderr=subprocess.PIPE,
+-        )
++        process, log_file = self._launch_container_command(command, "kill")
+         time.sleep(3)
++        log_file.close()
++        if self._bridge_log_file:
++            self._bridge_log_file.close()
++            self._bridge_log_file = None
+ 
+     def set_global_plan(self, global_plan_gps, global_plan_world_coord):
+         """
+         Set the plan (route) for the agent
+         """
++        self._write_route_waypoint_file(global_plan_world_coord)
++
+         # Set the destination and map name
+         dest_tf = global_plan_world_coord[-1][0]
+         carla_map = CarlaDataProvider.get_map()
+-        wp = carla_map.get_waypoint(dest_tf.location)
+-        wp = wp.next(10)[0]
+-        dest_lc = wp.transform.location
+-        dest_yaw = wp.transform.rotation.yaw
+-        self.x = dest_lc.x
+-        self.y = dest_lc.y
+-        self.z = dest_lc.z
++        dest_lc = dest_tf.location
++        dest_yaw = dest_tf.rotation.yaw
++        extension_meters = self._get_destination_extension_meters()
++        forward = dest_tf.get_forward_vector()
++        apollo_dest_lc = carla.Location(
++            x=dest_lc.x + forward.x * extension_meters,
++            y=dest_lc.y + forward.y * extension_meters,
++            z=dest_lc.z + forward.z * extension_meters,
++        )
++        print(
++            "Apollo destination compensation: "
++            f"leaderboard=({dest_lc.x:.3f}, {dest_lc.y:.3f}, {dest_lc.z:.3f}) "
++            f"extension={extension_meters:.3f}m "
++            f"apollo=({apollo_dest_lc.x:.3f}, {apollo_dest_lc.y:.3f}, {apollo_dest_lc.z:.3f})"
++        )
++        self.x = apollo_dest_lc.x
++        self.y = apollo_dest_lc.y
++        self.z = apollo_dest_lc.z
+         self.yaw = dest_yaw
+         self.m = carla_map.name.split("/")[-1]

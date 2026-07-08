@@ -22,6 +22,7 @@ import { motion } from 'framer-motion'
 import toast from 'react-hot-toast'
 import { apiClient } from '../services/api'
 import type { ExperimentListItem } from '../types'
+import { formatDateTime, formatDurationSeconds, secondsBetweenTimestamps } from '../utils/timeFormat'
 import clsx from 'clsx'
 
 export function HistoryPage() {
@@ -29,7 +30,7 @@ export function HistoryPage() {
   const [statusFilter, setStatusFilter] = useState<string>('')
   const [methodFilter, setMethodFilter] = useState<string>('')
   const [agentFilter, setAgentFilter] = useState<string>('')
-  const [limit, setLimit] = useState(20)
+  const [limit] = useState(20)
   const [offset, setOffset] = useState(0)
   const queryClient = useQueryClient()
 
@@ -62,7 +63,7 @@ export function HistoryPage() {
   // Delete experiment mutation
   const deleteMutation = useMutation({
     mutationFn: (experimentId: string) => apiClient.deleteExperiment(experimentId),
-    onSuccess: (data, experimentId) => {
+    onSuccess: () => {
       toast.success('Experiment deleted successfully!')
       queryClient.invalidateQueries({ queryKey: ['experiments'] })
     },
@@ -79,18 +80,18 @@ export function HistoryPage() {
       const url = window.URL.createObjectURL(blob)
       const link = document.createElement('a')
       link.href = url
-      
+
       // Generate filename with timestamp
       const timestamp = new Date().toISOString().slice(0, 19).replace(/[T:]/g, '_')
       link.download = `experiment_${experimentId}_${timestamp}.zip`
-      
+
       document.body.appendChild(link)
       link.click()
-      
+
       // Cleanup
       window.URL.revokeObjectURL(url)
       document.body.removeChild(link)
-      
+
       toast.success('Download started!')
     },
     onError: (error: any) => {
@@ -108,72 +109,27 @@ export function HistoryPage() {
                            experiment.search_method.toLowerCase().includes(query)
       if (!matchesSearch) return false
     }
-    
+
     // Agent filter
     if (agentFilter && experiment.agent !== agentFilter) {
       return false
     }
-    
+
     return true
   })
 
   // Calculate summary statistics
   const summaryStats = React.useMemo(() => {
     if (!filteredExperiments) return null
-    
+
     const total = filteredExperiments.length
     const completed = filteredExperiments.filter(e => e.status === 'completed').length
     const running = filteredExperiments.filter(e => e.status === 'running').length
     const failed = filteredExperiments.filter(e => e.status === 'failed').length
     const withCollisions = filteredExperiments.filter(e => e.collision_found === true).length
-    
+
     return { total, completed, running, failed, withCollisions }
   }, [filteredExperiments])
-
-  const getStatusIcon = (status: string) => {
-    switch (status) {
-      case 'completed':
-        return <CheckCircleIcon className="h-5 w-5 text-green-500" />
-      case 'running':
-        return <PlayIcon className="h-5 w-5 text-blue-500 animate-pulse" />
-      case 'failed':
-        return <XCircleIcon className="h-5 w-5 text-red-500" />
-      case 'stopped':
-        return <StopIcon className="h-5 w-5 text-yellow-500" />
-      default:
-        return <ClockIcon className="h-5 w-5 text-gray-500" />
-    }
-  }
-
-  const getStatusColor = (status: string) => {
-    switch (status) {
-      case 'completed': return 'text-green-600 bg-green-100 dark:bg-green-900 dark:text-green-400'
-      case 'running': return 'text-blue-600 bg-blue-100 dark:bg-blue-900 dark:text-blue-400'
-      case 'failed': return 'text-red-600 bg-red-100 dark:bg-red-900 dark:text-red-400'
-      case 'stopped': return 'text-yellow-600 bg-yellow-100 dark:bg-yellow-900 dark:text-yellow-400'
-      default: return 'text-gray-600 bg-gray-100 dark:bg-gray-700 dark:text-gray-400'
-    }
-  }
-
-  const formatDuration = (startTime: string, endTime?: string) => {
-    if (!endTime) return 'In progress...'
-    
-    const start = new Date(startTime)
-    const end = new Date(endTime)
-    const duration = end.getTime() - start.getTime()
-    
-    const hours = Math.floor(duration / (1000 * 60 * 60))
-    const minutes = Math.floor((duration % (1000 * 60 * 60)) / (1000 * 60))
-    const seconds = Math.floor((duration % (1000 * 60)) / 1000)
-    
-    if (hours > 0) {
-      return `${hours}h ${minutes}m ${seconds}s`
-    } else if (minutes > 0) {
-      return `${minutes}m ${seconds}s`
-    } else {
-      return `${seconds}s`
-    }
-  }
 
   return (
     <motion.div
@@ -325,6 +281,9 @@ export function HistoryPage() {
               <option value="random">Random</option>
               <option value="pso">PSO</option>
               <option value="ga">Genetic Algorithm</option>
+              <option value="de">Differential Evolution</option>
+              <option value="sa">Simulated Annealing</option>
+              <option value="bo">Bayesian Optimization</option>
             </select>
           </div>
 
@@ -387,7 +346,7 @@ export function HistoryPage() {
                     Results
                   </th>
                   <th className="px-6 py-4 text-left text-xs font-medium text-gray-500 dark:text-gray-300 uppercase tracking-wider">
-                    Duration
+                    Execution Time
                   </th>
                   <th className="px-6 py-4 text-left text-xs font-medium text-gray-500 dark:text-gray-300 uppercase tracking-wider">
                     Created
@@ -399,9 +358,9 @@ export function HistoryPage() {
               </thead>
               <tbody className="bg-white dark:bg-gray-800 divide-y divide-gray-200 dark:divide-gray-700">
                 {filteredExperiments.map((experiment) => (
-                  <ExperimentRow 
-                    key={experiment.id} 
-                    experiment={experiment} 
+                  <ExperimentRow
+                    key={experiment.id}
+                    experiment={experiment}
                     onDuplicate={(id) => duplicateMutation.mutate(id)}
                     duplicating={duplicateMutation.isPending}
                     onDelete={(id) => deleteMutation.mutate(id)}
@@ -490,15 +449,15 @@ export function HistoryPage() {
   )
 }
 
-function ExperimentRow({ 
-  experiment, 
+function ExperimentRow({
+  experiment,
   onDuplicate,
   duplicating,
-  onDelete, 
+  onDelete,
   deleting,
   onDownload,
   downloading
-}: { 
+}: {
   experiment: ExperimentListItem
   onDuplicate: (id: string) => void
   duplicating: boolean
@@ -529,26 +488,6 @@ function ExperimentRow({
       case 'failed': return 'text-red-600 bg-red-100 dark:bg-red-900 dark:text-red-400'
       case 'stopped': return 'text-yellow-600 bg-yellow-100 dark:bg-yellow-900 dark:text-yellow-400'
       default: return 'text-gray-600 bg-gray-100 dark:bg-gray-700 dark:text-gray-400'
-    }
-  }
-
-  const formatDuration = (startTime: string, endTime?: string) => {
-    if (!endTime) return 'In progress...'
-    
-    const start = new Date(startTime)
-    const end = new Date(endTime)
-    const duration = end.getTime() - start.getTime()
-    
-    const hours = Math.floor(duration / (1000 * 60 * 60))
-    const minutes = Math.floor((duration % (1000 * 60 * 60)) / (1000 * 60))
-    const seconds = Math.floor((duration % (1000 * 60)) / 1000)
-    
-    if (hours > 0) {
-      return `${hours}h ${minutes}m`
-    } else if (minutes > 0) {
-      return `${minutes}m ${seconds}s`
-    } else {
-      return `${seconds}s`
     }
   }
 
@@ -596,7 +535,7 @@ function ExperimentRow({
       <td className="px-6 py-4 whitespace-nowrap text-sm text-gray-900 dark:text-white">
         <span className={clsx(
           'inline-flex items-center px-2 py-1 rounded text-xs font-medium',
-          experiment.agent === 'apollo' 
+          experiment.agent === 'apollo'
             ? 'text-purple-800 bg-purple-100 dark:bg-purple-900 dark:text-purple-200'
             : 'text-blue-800 bg-blue-100 dark:bg-blue-900 dark:text-blue-200'
         )}>
@@ -605,13 +544,18 @@ function ExperimentRow({
       </td>
 
       <td className="px-6 py-4 whitespace-nowrap text-sm text-gray-900 dark:text-white">
-        {experiment.total_iterations ? (
+        {experiment.planned_iterations ? (
           <div className="flex items-center">
             <div className="flex-1">
               <div className="text-xs text-gray-500 dark:text-gray-400">
-                {experiment.total_iterations} iterations
+                {experiment.completed_iterations ?? experiment.total_iterations ?? 0}/{experiment.planned_iterations} iterations
               </div>
-            </div>
+              {experiment.planned_scenarios !== undefined && (
+                <div className="text-xs text-gray-500 dark:text-gray-400">
+                  {experiment.completed_scenarios ?? 0}/{experiment.planned_scenarios} scenarios
+                </div>
+              )}
+              </div>
           </div>
         ) : (
           <span className="text-gray-500 dark:text-gray-400">-</span>
@@ -623,7 +567,7 @@ function ExperimentRow({
           {typeof experiment.collision_found === 'boolean' && (
             <div className={clsx(
               'text-xs px-2 py-1 rounded',
-              experiment.collision_found 
+              experiment.collision_found
                 ? 'bg-red-100 text-red-700 dark:bg-red-900 dark:text-red-400'
                 : 'bg-green-100 text-green-700 dark:bg-green-900 dark:text-green-400'
             )}>
@@ -639,11 +583,16 @@ function ExperimentRow({
       </td>
 
       <td className="px-6 py-4 whitespace-nowrap text-sm text-gray-500 dark:text-gray-400">
-        {formatDuration(experiment.created_at, experiment.completed_at)}
+        {experiment.status === 'running' && experiment.duration_seconds === undefined
+          ? 'In progress...'
+          : formatDurationSeconds(
+              experiment.duration_seconds ??
+              secondsBetweenTimestamps(experiment.started_at || experiment.created_at, experiment.completed_at)
+            )}
       </td>
 
       <td className="px-6 py-4 whitespace-nowrap text-sm text-gray-500 dark:text-gray-400">
-        {new Date(experiment.created_at).toLocaleDateString()}
+        {formatDateTime(experiment.created_at)}
       </td>
 
       <td className="px-6 py-4 whitespace-nowrap text-right text-sm font-medium">
@@ -655,7 +604,7 @@ function ExperimentRow({
           >
             <EyeIcon className="h-4 w-4" />
           </Link>
-          
+
           {experiment.status === 'completed' && (
             <button
               onClick={() => onDownload(experiment.id)}
@@ -666,7 +615,7 @@ function ExperimentRow({
               <ArrowDownTrayIcon className="h-4 w-4" />
             </button>
           )}
-          
+
           <button
             onClick={() => onDuplicate(experiment.id)}
             disabled={duplicating}
@@ -675,7 +624,7 @@ function ExperimentRow({
           >
             <DocumentDuplicateIcon className="h-4 w-4" />
           </button>
-          
+
           <button
             onClick={() => {
               if (window.confirm(`Are you sure you want to delete experiment "${experiment.name}"? This action cannot be undone.`)) {
@@ -692,4 +641,4 @@ function ExperimentRow({
       </td>
     </tr>
   )
-} 
+}

@@ -106,12 +106,59 @@ setup_gpu_support
 
 ########### source /opt/apollo/neo/setup.sh END ############
 
+if [ -f /apollo/cyber/setup.bash ]; then
+  source /apollo/cyber/setup.bash
+else
+  echo "Warning: /apollo/cyber/setup.bash not found; using explicit CapCo Apollo paths" >&2
+fi
+
+# Apollo 9's CUDA 11.1 runtime cannot execute against newer GPUs such as
+# RTX 40xx compute_89. Keep bridge-launched Apollo modules on CPU.
+export CUDA_VISIBLE_DEVICES=-1
+export USE_GPU=0
+export USE_GPU_TARGET=0
+export TF_NEED_CUDA=0
+
+export APOLLO_ROOT_DIR=/apollo
+export APOLLO_DISTRIBUTION_HOME=/apollo
+export CYBER_PATH=/apollo/cyber
+export APOLLO_DAG_PATH=/apollo
+export APOLLO_CONF_PATH=/apollo
+export APOLLO_FLAG_PATH=/apollo
+export APOLLO_LAUNCH_PATH=/apollo
+export APOLLO_MODEL_PATH=/apollo/modules/perception/data/models
+export APOLLO_PLUGIN_INDEX_PATH=/apollo/share/cyber_plugin_index
+export APOLLO_PLUGIN_SEARCH_IN_BAZEL_OUTPUT=1
+export APOLLO_PLUGIN_DESCRIPTION_PATH=/apollo
+export APOLLO_PLUGIN_LIB_PATH=/apollo/bazel-bin:/apollo/lib:/apollo
+export LD_LIBRARY_PATH=/apollo/bazel-bin:/apollo/lib:$LD_LIBRARY_PATH
+
+normalize_plugin_index() {
+  if [ -d "$APOLLO_PLUGIN_INDEX_PATH" ]; then
+    python3 - <<'PY'
+from pathlib import Path
+
+for path in Path("/apollo/share/cyber_plugin_index").iterdir():
+    if path.is_file():
+        path.write_text(path.read_text().strip("\r\n"))
+PY
+  fi
+}
+
+normalize_plugin_index
+
 export PYTHONPATH=$PYTHONPATH:/apollo/cyber
 export PYTHONPATH=$PYTHONPATH:/apollo/cyber/python
+export PYTHONPATH=$PYTHONPATH:/apollo/bazel-bin/cyber/python/internal
 export PYTHONPATH=$PYTHONPATH:/apollo
 export PYTHONPATH=$PYTHONPATH:/apollo/modules
 export PYTHONPATH=$PYTHONPATH:/apollo/modules/apollo-bridge
-export PYTHONPATH=$PYTHONPATH:/apollo/modules/apollo-bridge/carla_api/carla-0.9.14-py3.7-linux-x86_64.egg
+CARLA_EGG=$(find /apollo/modules/apollo-bridge/carla_api -maxdepth 1 -name 'carla-*.egg' 2>/dev/null | sort | tail -n 1)
+if [ -n "$CARLA_EGG" ]; then
+  export PYTHONPATH=$PYTHONPATH:$CARLA_EGG
+else
+  echo "Warning: no CARLA Python egg found under /apollo/modules/apollo-bridge/carla_api" >&2
+fi
 export PYTHONPATH=$PYTHONPATH:/apollo/bazel-bin
 
 

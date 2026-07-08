@@ -84,7 +84,7 @@ class Obstacle:
         obj.position.y = cyber_pose.position.y
         obj.position.z = cyber_pose.position.z
 
-        obj.theta = -math.radians(actor.get_transform().rotation.yaw)
+        obj.theta = utils.transforms.carla_rotation_to_cyber_heading(actor.get_transform().rotation)
         # Velocity
         carla_velocity = actor.get_velocity()
         obj.velocity.x = carla_velocity.x
@@ -112,4 +112,3 @@ class Obstacle:
         obj.type = classification
 
         return obj
-

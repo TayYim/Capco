@@ -70,12 +70,17 @@ export interface RewardFunctionConfig {
   name: string
   description: string
   parameters: Record<string, any>
+  parameter_ranges: Record<string, [number, number]>
+  formula?: string
+  pseudocode?: string
+  variables: string[]
   is_default: boolean
   is_active: boolean
 }
 
 export interface SearchMethodConfig {
   name: string
+  label?: string
   description: string
   default_parameters: Record<string, any>
   parameter_ranges: Record<string, [number, number]>
@@ -127,4 +132,4 @@ export interface ExperimentAnalysis {
     best_parameters: Record<string, number>
     parameter_correlations: Record<string, number>
   }
-} 
+}

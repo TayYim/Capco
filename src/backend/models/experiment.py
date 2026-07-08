@@ -25,6 +25,9 @@ class SearchMethodEnum(str, Enum):
     RANDOM = "random"
     PSO = "pso"
     GA = "ga"
+    DE = "de"
+    SA = "sa"
+    BO = "bo"
 
 
 class RewardFunctionEnum(str, Enum):
@@ -35,11 +38,12 @@ class RewardFunctionEnum(str, Enum):
     TTC = "ttc"
     TTC_DIV_DIST = "ttc_div_dist"
     WEIGHTED_MULTI = "weighted_multi"
+    CUSTOM = "custom"
 
 
 class RewardDataPoint(BaseModel):
     """Individual reward data point for charting."""
-    
+
     scenario_number: int = Field(description="Sequential scenario number (1, 2, 3, ...)")
     reward: float = Field(description="Reward value for this scenario")
     iteration: int = Field(description="Optimization iteration this scenario belongs to")
@@ -76,6 +80,26 @@ class ExperimentConfig(BaseModel):
     # GA-specific parameters  
     ga_pop_size: Optional[int] = Field(description="GA population size", default=30, gt=0, le=1000)
     ga_prob_mut: Optional[float] = Field(description="GA mutation probability", default=0.1, ge=0, le=1)
+
+    # Differential Evolution-specific parameters
+    de_pop_size: Optional[int] = Field(description="DE population size", default=20, ge=4, le=1000)
+    de_mutation: Optional[float] = Field(description="DE mutation factor", default=0.8, ge=0.0, le=2.0)
+    de_recombination: Optional[float] = Field(description="DE crossover/recombination rate", default=0.7, ge=0.0, le=1.0)
+
+    # Simulated Annealing-specific parameters
+    sa_initial_temperature: Optional[float] = Field(description="SA initial temperature", default=5.0, gt=0.0, le=10000.0)
+    sa_cooling_rate: Optional[float] = Field(description="SA geometric cooling rate", default=0.85, gt=0.0, lt=1.0)
+    sa_step_scale: Optional[float] = Field(description="SA proposal step scale relative to parameter range", default=0.2, gt=0.0, le=1.0)
+
+    # Bayesian Optimization-specific parameters
+    bo_initial_samples: Optional[int] = Field(description="BO random warm-up samples", default=3, ge=1, le=1000)
+    bo_candidate_pool: Optional[int] = Field(description="BO random candidate pool per guided step", default=64, ge=4, le=10000)
+    bo_exploration: Optional[float] = Field(description="BO exploration weight for uncertainty", default=1.0, ge=0.0, le=100.0)
+
+    # Generic JSON-backed method and reward configuration
+    search_parameters: Optional[Dict[str, Any]] = Field(description="Search method parameters persisted as JSON", default=None)
+    reward_config: Optional[Dict[str, float]] = Field(description="Reward function numeric configuration", default=None)
+    custom_reward_formula: Optional[str] = Field(description="User-defined reward formula for custom reward", default=None)
     
     @validator('agent')
     def validate_agent(cls, v):
@@ -92,6 +116,13 @@ class ExperimentConfig(BaseModel):
             for param_name, (min_val, max_val) in v.items():
                 if min_val >= max_val:
                     raise ValueError(f"Invalid range for {param_name}: min ({min_val}) >= max ({max_val})")
+        return v
+
+    @validator('custom_reward_formula', always=True)
+    def validate_custom_reward_formula_present(cls, v, values):
+        """Require a formula when custom reward is selected."""
+        if values.get('reward_function') == RewardFunctionEnum.CUSTOM and not v:
+            raise ValueError("custom_reward_formula is required when reward_function is custom")
         return v
 
 
@@ -207,6 +238,13 @@ class ExperimentListItem(BaseModel):
     collision_found: Optional[bool] = Field(description="Whether collision was found")
     best_reward: Optional[float] = Field(description="Best reward achieved")
     total_iterations: Optional[int] = Field(description="Total iterations")
+    started_at: Optional[datetime] = Field(default=None, description="Start timestamp")
+    duration_seconds: Optional[float] = Field(default=None, description="Server-computed execution duration")
+    server_time: Optional[datetime] = Field(default=None, description="Server timestamp when this list item was generated")
+    planned_iterations: Optional[int] = Field(default=None, description="Configured iteration count")
+    completed_iterations: Optional[int] = Field(default=None, description="Completed optimization iterations")
+    planned_scenarios: Optional[int] = Field(default=None, description="Configured total scenario executions")
+    completed_scenarios: Optional[int] = Field(default=None, description="Completed scenario executions")
 
 
 class ExperimentCreate(BaseModel):
@@ -220,4 +258,4 @@ class ExperimentUpdate(BaseModel):
     """Request model for updating experiment metadata."""
     
     notes: Optional[str] = Field(description="User notes about the experiment")
-    tags: Optional[List[str]] = Field(description="Tags for categorizing experiments") 
+    tags: Optional[List[str]] = Field(description="Tags for categorizing experiments")

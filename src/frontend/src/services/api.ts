@@ -1,9 +1,10 @@
 import axios, { AxiosInstance, AxiosError } from 'axios'
 import toast from 'react-hot-toast'
-import type { 
-  ExperimentData, 
-  ExperimentConfig, 
+import type {
+  ExperimentData,
+  ExperimentConfig,
   ExperimentResult,
+  ExperimentVideo,
   ExperimentListItem,
   RouteInfo,
   RouteFileInfo,
@@ -13,11 +14,12 @@ import type {
   ParameterRange,
   SystemInfo,
   FileInfo,
-  ExperimentAnalysis 
+  ExperimentAnalysis
 } from '@/types'
+import { getApiBaseUrl } from './endpoints'
 
 // Environment configuration
-const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || 'http://localhost:8089'
+const API_BASE_URL = getApiBaseUrl(import.meta.env.VITE_API_BASE_URL)
 
 class ApiClient {
   private client: AxiosInstance
@@ -48,7 +50,9 @@ class ApiClient {
     this.client.interceptors.response.use(
       (response) => response,
       (error: AxiosError) => {
-        this.handleApiError(error)
+        if (!(error.config as any)?.suppressToast) {
+          this.handleApiError(error)
+        }
         return Promise.reject(error)
       }
     )
@@ -121,6 +125,22 @@ class ApiClient {
 
   async getExperimentResults(id: string): Promise<ExperimentResult> {
     const response = await this.client.get(`/api/experiments/${id}/results`)
+    return response.data
+  }
+
+  async getExperimentVideo(id: string, options?: { suppressToast?: boolean }): Promise<ExperimentVideo> {
+    const response = await this.client.get(
+      `/api/results/video/${id}`,
+      options?.suppressToast ? ({ suppressToast: true } as any) : undefined
+    )
+    return response.data
+  }
+
+  async getExperimentVideoArtifacts(id: string, options?: { suppressToast?: boolean }): Promise<ExperimentVideo[]> {
+    const response = await this.client.get(
+      `/api/results/video/${id}/artifacts`,
+      options?.suppressToast ? ({ suppressToast: true } as any) : undefined
+    )
     return response.data
   }
 
@@ -206,8 +226,11 @@ class ApiClient {
   }
 
   // Results API
-  async listExperimentFiles(experimentId: string): Promise<FileInfo[]> {
-    const response = await this.client.get(`/api/results/files/${experimentId}`)
+  async listExperimentFiles(experimentId: string, options?: { suppressToast?: boolean }): Promise<FileInfo[]> {
+    const response = await this.client.get(
+      `/api/results/files/${experimentId}`,
+      options?.suppressToast ? ({ suppressToast: true } as any) : undefined
+    )
     return response.data
   }
 
@@ -249,4 +272,4 @@ class ApiClient {
 export const apiClient = new ApiClient()
 
 // Export for use in React Query
-export default apiClient 
+export default apiClient

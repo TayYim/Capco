@@ -3,9 +3,9 @@
 
 export type ExperimentStatus = 'created' | 'running' | 'completed' | 'failed' | 'stopped'
 
-export type SearchMethod = 'random' | 'pso' | 'ga'
+export type SearchMethod = 'random' | 'pso' | 'ga' | 'de' | 'sa' | 'bo'
 
-export type RewardFunction = 'collision' | 'distance' | 'safety_margin' | 'ttc' | 'ttc_div_dist' | 'weighted_multi'
+export type RewardFunction = 'collision' | 'distance' | 'safety_margin' | 'ttc' | 'ttc_div_dist' | 'weighted_multi' | 'custom'
 
 export type AgentType = 'ba' | 'apollo'
 
@@ -42,6 +42,18 @@ export interface ExperimentConfig {
   pso_c2?: number
   ga_pop_size?: number
   ga_prob_mut?: number
+  de_pop_size?: number
+  de_mutation?: number
+  de_recombination?: number
+  sa_initial_temperature?: number
+  sa_cooling_rate?: number
+  sa_step_scale?: number
+  bo_initial_samples?: number
+  bo_candidate_pool?: number
+  bo_exploration?: number
+  search_parameters?: Record<string, any>
+  reward_config?: Record<string, number>
+  custom_reward_formula?: string
 }
 
 export interface ProgressInfo {
@@ -115,6 +127,21 @@ export interface ExperimentResult {
   output_directory?: string
 }
 
+export interface ExperimentVideo {
+  available: boolean
+  status: 'ready' | 'running' | 'missing' | 'error' | string
+  artifact_id?: string | null
+  label?: string | null
+  iteration?: number | null
+  run_number?: number | null
+  filename?: string | null
+  size?: number | null
+  modified?: string | null
+  mime_type?: string | null
+  stream_url?: string | null
+  message?: string | null
+}
+
 export interface ExperimentListItem {
   id: string
   name: string
@@ -125,7 +152,14 @@ export interface ExperimentListItem {
   agent: string
   status: ExperimentStatus
   created_at: string
+  started_at?: string
   completed_at?: string
+  duration_seconds?: number
+  server_time?: string
+  planned_iterations?: number
+  completed_iterations?: number
+  planned_scenarios?: number
+  completed_scenarios?: number
   collision_found?: boolean
   best_reward?: number
   total_iterations?: number
@@ -164,4 +198,4 @@ export interface ConnectionMessage {
   message: string
 }
 
-export type WebSocketMessage = LogMessage | ProgressMessage | ConnectionMessage 
+export type WebSocketMessage = LogMessage | ProgressMessage | ConnectionMessage

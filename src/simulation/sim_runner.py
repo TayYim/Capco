@@ -19,7 +19,9 @@ import argparse
 import subprocess
 import sys
 import os
+import math
 import select
+import socket
 import termios
 import tty
 from pathlib import Path
@@ -49,7 +51,102 @@ except (ImportError, RuntimeError) as e:
 sys.path.insert(0, str(Path(__file__).parent.parent))
 from utils.xml_utils import display_route_info, parse_route_scenarios, validate_route_exists
 from utils.parameter_range_manager import ParameterRangeManager
-from rewards import RewardRegistry
+from rewards import RewardRegistry, compile_custom_reward_formula, validate_custom_reward_formula
+
+
+POPULATION_SEARCH_METHODS = {"pso", "ga", "de"}
+DEFAULT_ROUTE_FILE = "default"
+APOLLO_DEFAULT_ROUTE_FILE = "capco_route1_short_no_scenarios"
+APOLLO_ROUTE_PROBE_RUNTIME_DEFAULTS = {
+    "CAPCO_APOLLO_PERCEPTION_SWITCH": "1",
+    "CAPCO_APOLLO_ENABLE_ROUTE_WAYPOINTS": "0",
+    "CAPCO_APOLLO_ENABLE_LANE_FOLLOW_REISSUE": "1",
+    "CAPCO_APOLLO_RESTART_ON_STALE_PLANNING": "1",
+    "CAPCO_APOLLO_PACE_BRIDGE_TICKS": "1",
+    "CAPCO_APOLLO_ROUTE_WAYPOINT_SPACING_METERS": "20",
+    "CAPCO_APOLLO_LOW_SPEED_THROTTLE_FLOOR": "0.6",
+    "CAPCO_APOLLO_LOW_SPEED_THRESHOLD_MPS": "0.6",
+    "CAPCO_APOLLO_LOW_SPEED_MIN_DESTINATION_DISTANCE_M": "0",
+    "CAPCO_APOLLO_MAX_ABS_STEER": "0.05",
+}
+APOLLO_ROUTE_PROBE_ROUTE_DEFAULTS = {
+    "capco_route2_no_scenarios_probe": {
+        "CAPCO_APOLLO_STEERING_TARGET_SIGN": "-1",
+    },
+    "capco_route3_no_scenarios_probe": {
+        "CAPCO_APOLLO_STEERING_TARGET_SIGN": "1",
+    },
+}
+APOLLO_ROUTE_PROBE_FILES = set(APOLLO_ROUTE_PROBE_ROUTE_DEFAULTS)
+
+
+def resolve_default_route_file(agent: str, route_file: Optional[str]) -> str:
+    if route_file:
+        return route_file
+    if agent == "apollo":
+        return APOLLO_DEFAULT_ROUTE_FILE
+    return DEFAULT_ROUTE_FILE
+
+
+def _route_file_key(route_file: str) -> str:
+    return Path(str(route_file)).stem
+
+
+def apply_apollo_route_runtime_defaults(env: Dict[str, str], route_file: str) -> None:
+    route_key = _route_file_key(route_file)
+    if route_key not in APOLLO_ROUTE_PROBE_FILES:
+        return
+
+    for key, value in APOLLO_ROUTE_PROBE_RUNTIME_DEFAULTS.items():
+        env.setdefault(key, value)
+    for key, value in APOLLO_ROUTE_PROBE_ROUTE_DEFAULTS[route_key].items():
+        env.setdefault(key, value)
+
+
+def load_env_config(config_path: Optional[Union[str, Path]] = None) -> Dict[str, str]:
+    """Load the project env_config.json env block."""
+    if config_path is None:
+        project_root = Path(__file__).resolve().parent.parent.parent
+        config_path = project_root / "env_config.json"
+
+    config_path = Path(config_path)
+    with config_path.open("r", encoding="utf-8") as f:
+        config = json.load(f)
+
+    env = config.get("env", {})
+    if not isinstance(env, dict):
+        raise ValueError(f"Invalid env block in {config_path}")
+
+    path_keys = {"CARLA_ROOT", "SCENARIO_RUNNER_ROOT", "LEADERBOARD_ROOT", "PROJECT_ROOT"}
+    config_root = config_path.parent
+    resolved_env = {}
+    for key, value in env.items():
+        key = str(key)
+        value = str(value)
+        if key in path_keys:
+            path = Path(value).expanduser()
+            if not path.is_absolute():
+                path = config_root / path
+            value = str(path.resolve())
+        resolved_env[key] = value
+
+    return resolved_env
+
+
+def resolve_carla_path(project_root: Optional[Union[str, Path]] = None) -> Path:
+    """Resolve CARLA root from runtime env, env_config.json, then local default."""
+    env_override = os.environ.get("FUZZING_CARLA_PATH") or os.environ.get("CARLA_ROOT")
+    if env_override:
+        return Path(env_override).expanduser()
+
+    root = Path(project_root) if project_root is not None else Path(__file__).resolve().parent.parent.parent
+    env_config = root / "env_config.json"
+    if env_config.exists():
+        configured = load_env_config(env_config).get("CARLA_ROOT")
+        if configured:
+            return Path(configured).expanduser()
+
+    return root / "dependencies" / "CARLA_0.9.15"
 
 
 class ProgressLogger:
@@ -169,6 +266,7 @@ def search_method_decorator(method_name: str):
                 
                 # Save all results
                 self._save_search_results()
+                self._create_simulation_video()
                 
                 self.logger.info(f"Search completed. Method: {method_name}")
                 self.logger.info(f"Results saved to: {self.output_dir}")
@@ -221,7 +319,7 @@ class ScenarioFuzzer:
     """
     
     # Class-level configuration
-    SUPPORTED_SEARCH_METHODS = ['random', 'pso', 'ga'] if SKO_AVAILABLE else ['random']
+    SUPPORTED_SEARCH_METHODS = ['random', 'de', 'sa', 'bo', 'pso', 'ga'] if SKO_AVAILABLE else ['random', 'de', 'sa', 'bo']
     SUPPORTED_AGENTS = ['ba', 'apollo']
     
     def __init__(self, 
@@ -236,6 +334,10 @@ class ScenarioFuzzer:
                  restart_gap: int = 5,
                  reward_function: str = "ttc",
                  agent: str = "ba",
+                 output_directory: Optional[Union[str, Path]] = None,
+                 record_video: bool = True,
+                 video_frame_stride: int = 5,
+                 video_fps: int = 10,
                  # PSO parameters
                  pso_pop_size: int = 20,
                  pso_w: float = 0.8,
@@ -243,13 +345,28 @@ class ScenarioFuzzer:
                  pso_c2: float = 0.5,
                  # GA parameters
                  ga_pop_size: int = 50,
-                 ga_prob_mut: float = 0.1):
+                 ga_prob_mut: float = 0.1,
+                 # Differential Evolution parameters
+                 de_pop_size: int = 20,
+                 de_mutation: float = 0.8,
+                 de_recombination: float = 0.7,
+                 # Simulated Annealing parameters
+                 sa_initial_temperature: float = 5.0,
+                 sa_cooling_rate: float = 0.85,
+                 sa_step_scale: float = 0.2,
+                 # Bayesian Optimization parameters
+                 bo_initial_samples: int = 3,
+                 bo_candidate_pool: int = 64,
+                 bo_exploration: float = 1.0,
+                 # Reward configuration
+                 reward_config: Optional[Dict[str, float]] = None,
+                 custom_reward_formula: Optional[str] = None):
         """
         Initialize the scenario fuzzer.
         
         Args:
             route_id: ID of the route to fuzz
-            search_method: Search algorithm to use ('random', 'pso', 'ga')
+            search_method: Search algorithm to use ('random', 'pso', 'ga', 'de', 'sa', 'bo')
             num_iterations: Number of search iterations
             route_file: Name of the route file
             timeout_seconds: Timeout for each simulation
@@ -259,6 +376,10 @@ class ScenarioFuzzer:
             reward_function: Name of the reward function to use
             restart_gap: Number of runs before restarting CARLA
             agent: Agent type to use ('ba' for Behavior Agent, 'apollo' for Apollo)
+            output_directory: Optional explicit output directory
+            record_video: Capture and compress a browser-playable simulation clip
+            video_frame_stride: Save one video frame per N CARLA camera frames
+            video_fps: Output video frame rate
             pso_pop_size: PSO population size
             pso_w: PSO inertia weight
             pso_c1: PSO cognitive parameter
@@ -285,6 +406,9 @@ class ScenarioFuzzer:
         self.agent = agent
         self.timeout_seconds = timeout_seconds
         self.headless = headless
+        self.record_video = record_video
+        self.video_frame_stride = max(1, int(video_frame_stride))
+        self.video_fps = max(1, int(video_fps))
         
         # Agent-specific configuration
         self.restart_gap = 1 if agent == "apollo" else restart_gap  # Apollo needs frequent restarts
@@ -294,9 +418,9 @@ class ScenarioFuzzer:
         self._apollo_config = None
         
         # Paths
-        self.carla_path = Path("/home/tay/Applications/CARLA_LB")  # TODO: get it from config file
         self.script_dir = Path(__file__).parent.absolute()
         self.project_root = self.script_dir.parent.parent
+        self.carla_path = resolve_carla_path(self.project_root)
         
         # State variables
         self.should_exit = False
@@ -319,13 +443,36 @@ class ScenarioFuzzer:
         # GA parameters
         self.ga_pop_size = ga_pop_size
         self.ga_prob_mut = ga_prob_mut
+
+        # Differential Evolution parameters
+        self.de_pop_size = de_pop_size
+        self.de_mutation = de_mutation
+        self.de_recombination = de_recombination
+
+        # Simulated Annealing parameters
+        self.sa_initial_temperature = sa_initial_temperature
+        self.sa_cooling_rate = sa_cooling_rate
+        self.sa_step_scale = sa_step_scale
+
+        # Bayesian Optimization parameters
+        self.bo_initial_samples = bo_initial_samples
+        self.bo_candidate_pool = bo_candidate_pool
+        self.bo_exploration = bo_exploration
         
         # Reward function configuration
         self.reward_function_name = reward_function
+        self.reward_config = reward_config or {}
+        self.custom_reward_formula = custom_reward_formula
         try:
-            self.reward_function = RewardRegistry.get_function(reward_function)
+            if reward_function == "custom":
+                if not custom_reward_formula:
+                    raise ValueError("custom reward requires --custom-reward-formula")
+                validate_custom_reward_formula(custom_reward_formula)
+                self.reward_function = compile_custom_reward_formula(custom_reward_formula)
+            else:
+                self.reward_function = RewardRegistry.get_function(reward_function)
         except ValueError as e:
-            available_functions = RewardRegistry.list_functions()
+            available_functions = RewardRegistry.list_functions() + ["custom"]
             raise ValueError(f"Invalid reward function '{reward_function}'. Available: {available_functions}") from e
         
         # Search state management
@@ -345,9 +492,14 @@ class ScenarioFuzzer:
         self._search_bounds = None
         
         # Setup output directory
-        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        self.output_dir = (self.project_root / "output" / 
-                          f"fuzzing_{route_file}_{route_id}_{search_method}_{timestamp}")
+        if output_directory:
+            self.output_dir = Path(output_directory)
+            if not self.output_dir.is_absolute():
+                self.output_dir = self.project_root / self.output_dir
+        else:
+            timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+            self.output_dir = (self.project_root / "output" /
+                              f"fuzzing_{route_file}_{route_id}_{search_method}_{timestamp}")
         self.output_dir.mkdir(parents=True, exist_ok=True)
         
         # Data collection for experiment results
@@ -364,6 +516,7 @@ class ScenarioFuzzer:
         
         # Log reward function after logger is set up
         self.logger.info(f"Using reward function: {reward_function}")
+        self.logger.info(f"Using CARLA root: {self.carla_path}")
         
         # Initialize parameter range manager
         self.parameter_range_manager = ParameterRangeManager(logger=self.logger)
@@ -631,8 +784,8 @@ class ScenarioFuzzer:
         """
         self.current_iteration += 1
         
-        # Update population tracking for PSO/GA
-        if self.search_method in ['pso', 'ga']:
+        # Update population tracking for population-based methods
+        if self.search_method in POPULATION_SEARCH_METHODS:
             self.current_population_index += 1
             if self.current_population_index > self.population_size:
                 # End previous iteration
@@ -658,9 +811,9 @@ class ScenarioFuzzer:
         # Update XML with new parameters
         self._update_scenario_xml(parameters)
         
-        # Log current parameters with enhanced info for PSO/GA
+        # Log current parameters with enhanced info for population methods
         param_dict = dict(zip(self._param_names, parameters))
-        if self.search_method in ['pso', 'ga']:
+        if self.search_method in POPULATION_SEARCH_METHODS:
             self.logger.info(f"Testing scenario {self.current_population_index}/{self.population_size} in iteration {self.current_optimization_iteration}: {param_dict}")
         else:
             self.logger.info(f"Iteration {self.current_iteration}: Testing parameters {param_dict}")
@@ -679,15 +832,25 @@ class ScenarioFuzzer:
                 raise RuntimeError("Failed to restart CARLA")
         
         # Run simulation
+        self._clear_runtime_result_files()
         run_status = self.run_simulation_with_timeout(self.current_iteration)
-        
+
         # Process results
         result = self.process_epoch_result(self.current_iteration)
+        result.update(self._current_parameter_fields(parameters))
+        result["simulation_exit_code"] = run_status
+        result["valid_result"] = self._is_valid_simulation_result(result, run_status)
+        result["reward_config"] = getattr(self, "reward_config", {})
+        if not result["valid_result"]:
+            result["invalid_reason"] = self._invalid_result_reason(result, run_status)
+            self.logger.warning(f"Invalid simulation result: {result['invalid_reason']}")
+        else:
+            result["invalid_reason"] = None
         self.experiment_results.append(result)
-        
+
         # Calculate reward using selected reward function (lower is better)
-        reward = self.reward_function(result)
-        
+        reward = self.reward_function(result) if result["valid_result"] else float("inf")
+
         # Log progress reward
         self.progress_logger.log_reward(reward)
         
@@ -706,11 +869,13 @@ class ScenarioFuzzer:
             self.logger.info(f"🎯 COLLISION FOUND! Reward ({self.reward_function_name}): {reward:.3f}")
         elif min_ttc is not None:
             self.logger.info(f"No collision, min TTC: {min_ttc:.3f}, reward ({self.reward_function_name}): {reward:.3f}")
+        elif result["valid_result"]:
+            self.logger.info(f"Valid result without TTC metrics, reward ({self.reward_function_name}): {reward:.3f}")
         else:
             self.logger.info(f"Invalid result, reward ({self.reward_function_name}): {reward:.3f}")
         
-        # Update best solution
-        if reward < self.best_reward:
+        # Update best solution only with valid simulation results.
+        if result["valid_result"] and reward < self.best_reward:
             self.best_reward = reward
             self.best_solution = parameters.copy()
             self.logger.info(f"🌟 NEW BEST SOLUTION! Reward: {reward:.3f}, Parameters: {param_dict}")
@@ -725,10 +890,18 @@ class ScenarioFuzzer:
         self.search_history_data['methods'].append(self.current_search_method)
         
         # For random search, end iteration immediately
-        if self.search_method == 'random':
+        if self.search_method not in POPULATION_SEARCH_METHODS:
             self.progress_logger.end_iteration(self.current_optimization_iteration)
         
         return reward
+
+    def _current_parameter_fields(self, parameters: List[float]) -> Dict[str, Any]:
+        """Return CSV-ready scenario parameter fields for this candidate."""
+        return {
+            f"param_{param_name}": parameters[index]
+            for index, param_name in enumerate(self._param_names)
+            if index < len(parameters)
+        }
 
     def _update_scenario_xml(self, parameters: List[float]):
         """Update the scenario XML file with new parameter values."""
@@ -813,11 +986,11 @@ class ScenarioFuzzer:
                 best_solution_list = self.best_solution.tolist() if hasattr(self.best_solution, 'tolist') else list(self.best_solution)
             
             best_solution_data = {
-                'best_reward': float(self.best_reward) if not np.isnan(self.best_reward) else None,
+                'best_reward': float(self.best_reward) if np.isfinite(self.best_reward) else None,
                 'best_parameters': dict(zip(self._param_names, best_solution_list)) if best_solution_list is not None else None,
                 'search_method': self.current_search_method,
                 'total_iterations': self.current_iteration,
-                'collision_found': float(self.best_reward) == 0.0 if not np.isnan(self.best_reward) else False,
+                'collision_found': float(self.best_reward) == 0.0 if np.isfinite(self.best_reward) else False,
                 'search_bounds': dict(zip(self._param_names, self._search_bounds)) if self._search_bounds else {},
                 'timestamp': datetime.now().isoformat()
             }
@@ -834,6 +1007,57 @@ class ScenarioFuzzer:
             self.logger.error(f"Error saving search results: {e}")
 
     # Search method implementations
+    def _bounds_arrays(self) -> Tuple[np.ndarray, np.ndarray]:
+        if not self._search_bounds:
+            raise ValueError("No search bounds available for optimization")
+        lb = np.array([bound[0] for bound in self._search_bounds], dtype=float)
+        ub = np.array([bound[1] for bound in self._search_bounds], dtype=float)
+        return lb, ub
+
+    def _sample_uniform_parameters(self) -> np.ndarray:
+        lb, ub = self._bounds_arrays()
+        return np.random.uniform(lb, ub)
+
+    def _clip_parameters(self, parameters: np.ndarray) -> np.ndarray:
+        lb, ub = self._bounds_arrays()
+        return np.clip(parameters, lb, ub)
+
+    def _rbf_surrogate_predict(
+        self,
+        train_x: np.ndarray,
+        train_y: np.ndarray,
+        candidates: np.ndarray,
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        """Small Gaussian-process-style RBF surrogate for dependency-free BO."""
+        if len(train_x) < 2:
+            mean = np.full(len(candidates), float(np.mean(train_y)))
+            std = np.full(len(candidates), float(np.std(train_y) + 1.0))
+            return mean, std
+
+        x_scale = np.maximum(np.std(train_x, axis=0), 1e-6)
+        x_train = train_x / x_scale
+        x_candidates = candidates / x_scale
+        y_mean = float(np.mean(train_y))
+        y_centered = train_y - y_mean
+
+        diff = x_train[:, None, :] - x_train[None, :, :]
+        kernel = np.exp(-0.5 * np.sum(diff * diff, axis=2))
+        kernel += np.eye(len(train_x)) * 1e-6
+
+        candidate_diff = x_train[:, None, :] - x_candidates[None, :, :]
+        cross_kernel = np.exp(-0.5 * np.sum(candidate_diff * candidate_diff, axis=2))
+
+        try:
+            alpha = np.linalg.solve(kernel, y_centered)
+            solved_cross = np.linalg.solve(kernel, cross_kernel)
+        except np.linalg.LinAlgError:
+            alpha = np.linalg.lstsq(kernel, y_centered, rcond=None)[0]
+            solved_cross = np.linalg.lstsq(kernel, cross_kernel, rcond=None)[0]
+
+        mean = y_mean + cross_kernel.T @ alpha
+        variance = np.maximum(1.0 - np.sum(cross_kernel * solved_cross, axis=0), 1e-9)
+        return mean, np.sqrt(variance)
+
     @SearchMethodRegistry.register('random')
     @search_method_decorator('random')
     def search_random(self, iterations: Optional[int] = None) -> Tuple[List[float], float]:
@@ -850,7 +1074,10 @@ class ScenarioFuzzer:
             iterations = self.num_iterations
             
         if not self._search_bounds:
-            raise ValueError("No search bounds available for optimization")
+            self.logger.info(
+                "No fuzzable parameters detected; running route-only random smoke "
+                f"for {iterations} iteration(s)."
+            )
             
         self.logger.info(f"Starting random search with {iterations} iterations")
         
@@ -862,7 +1089,9 @@ class ScenarioFuzzer:
                 self.logger.info("Random search terminated by user")
                 break
                 
-            # Generate random parameters within bounds
+            # Generate random parameters within bounds. For route-only smoke
+            # routes, bounds are empty and this intentionally evaluates the
+            # unchanged route once per requested iteration.
             parameters = []
             for lower, upper in self._search_bounds:
                 param_value = random.uniform(lower, upper)
@@ -947,21 +1176,15 @@ class ScenarioFuzzer:
                   lb=lb, ub=ub, w=w, c1=c1, c2=c2)  # type: ignore
         
         # Run PSO
-        best_x, best_y = pso.run()
+        pso.run()
         
         # End the final iteration
         if self.current_optimization_iteration > 0:
             self.progress_logger.end_iteration(self.current_optimization_iteration)
         
-        # Ensure best_y is a scalar value
-        if hasattr(best_y, 'item'):
-            best_y = best_y.item()  # Convert numpy scalar to Python scalar
-        elif isinstance(best_y, np.ndarray):
-            best_y = float(best_y[0])  # Take first element if array
-        else:
-            best_y = float(best_y)  # Regular float conversion for other cases
-        
-        return best_x.tolist(), best_y
+        if self.best_solution is None:
+            raise ValueError("No valid solution found during Particle Swarm Optimization")
+        return list(self.best_solution), float(self.best_reward)
 
     @SearchMethodRegistry.register('ga')
     @search_method_decorator('ga')
@@ -1022,13 +1245,212 @@ class ScenarioFuzzer:
                 lb=lb, ub=ub, prob_mut=prob_mut, precision=1e-7)  # type: ignore
         
         # Run GA
-        best_x, best_y = ga.run()
+        ga.run()
         
         # End the final iteration
         if self.current_optimization_iteration > 0:
             self.progress_logger.end_iteration(self.current_optimization_iteration)
         
-        return best_x.tolist(), float(best_y)
+        if self.best_solution is None:
+            raise ValueError("No valid solution found during Genetic Algorithm")
+        return list(self.best_solution), float(self.best_reward)
+
+    @SearchMethodRegistry.register('de')
+    @search_method_decorator('de')
+    def search_de(
+        self,
+        iterations: Optional[int] = None,
+        pop_size: Optional[int] = None,
+        mutation: Optional[float] = None,
+        recombination: Optional[float] = None,
+    ) -> Tuple[List[float], float]:
+        """Differential Evolution with exactly iterations * pop_size evaluations."""
+        if iterations is None:
+            iterations = self.num_iterations
+        if pop_size is None:
+            pop_size = self.de_pop_size
+        if mutation is None:
+            mutation = self.de_mutation
+        if recombination is None:
+            recombination = self.de_recombination
+        if pop_size < 4:
+            raise ValueError("Differential Evolution population size must be at least 4")
+
+        lb, ub = self._bounds_arrays()
+        n_dim = len(lb)
+        self.logger.info(
+            f"Starting Differential Evolution with {iterations} generations, population size {pop_size}"
+        )
+        self.logger.info(f"DE parameters: mutation={mutation}, recombination={recombination}")
+
+        self.progress_logger.start_experiment(iterations)
+        self.population_size = pop_size
+        self.current_optimization_iteration = 1
+        self.current_population_index = 0
+        self.progress_logger.start_iteration(1)
+
+        population = np.random.uniform(lb, ub, size=(pop_size, n_dim))
+        scores = np.full(pop_size, np.inf)
+
+        for generation in range(iterations):
+            if self.should_exit:
+                self.logger.info("Differential Evolution terminated by user")
+                break
+
+            for index in range(pop_size):
+                if self.should_exit:
+                    break
+
+                if generation == 0:
+                    candidate = population[index]
+                else:
+                    choices = [i for i in range(pop_size) if i != index]
+                    a_idx, b_idx, c_idx = np.random.choice(choices, size=3, replace=False)
+                    mutant = population[a_idx] + mutation * (population[b_idx] - population[c_idx])
+                    mutant = np.clip(mutant, lb, ub)
+                    crossover_mask = np.random.rand(n_dim) < recombination
+                    crossover_mask[np.random.randint(0, n_dim)] = True
+                    candidate = np.where(crossover_mask, mutant, population[index])
+
+                reward = self._evaluate_scenario(candidate.tolist())
+                if reward < scores[index]:
+                    population[index] = candidate
+                    scores[index] = reward
+
+                if reward == 0.0:
+                    self.logger.info("Collision found! Terminating search early.")
+                    self.should_exit = True
+                    break
+
+        if self.current_optimization_iteration > 0:
+            self.progress_logger.end_iteration(self.current_optimization_iteration)
+        if self.best_solution is None:
+            raise ValueError("No valid solution found during Differential Evolution")
+        return list(self.best_solution), float(self.best_reward)
+
+    @SearchMethodRegistry.register('sa')
+    @search_method_decorator('sa')
+    def search_sa(
+        self,
+        iterations: Optional[int] = None,
+        initial_temperature: Optional[float] = None,
+        cooling_rate: Optional[float] = None,
+        step_scale: Optional[float] = None,
+    ) -> Tuple[List[float], float]:
+        """Simulated Annealing with one scenario evaluation per iteration."""
+        if iterations is None:
+            iterations = self.num_iterations
+        if initial_temperature is None:
+            initial_temperature = self.sa_initial_temperature
+        if cooling_rate is None:
+            cooling_rate = self.sa_cooling_rate
+        if step_scale is None:
+            step_scale = self.sa_step_scale
+
+        lb, ub = self._bounds_arrays()
+        span = np.maximum(ub - lb, 1e-9)
+        current = self._sample_uniform_parameters()
+        current_reward = None
+        temperature = float(initial_temperature)
+
+        self.logger.info(f"Starting Simulated Annealing with {iterations} iterations")
+        self.logger.info(
+            f"SA parameters: initial_temperature={initial_temperature}, cooling_rate={cooling_rate}, step_scale={step_scale}"
+        )
+        self.progress_logger.start_experiment(iterations)
+
+        for step in range(iterations):
+            if self.should_exit:
+                self.logger.info("Simulated Annealing terminated by user")
+                break
+
+            if step == 0 or current_reward is None:
+                candidate = current
+            else:
+                candidate = current + np.random.normal(0.0, span * step_scale)
+                candidate = np.clip(candidate, lb, ub)
+
+            reward = self._evaluate_scenario(candidate.tolist())
+            if current_reward is None or reward <= current_reward:
+                current = candidate
+                current_reward = reward
+            else:
+                accept_prob = math.exp(-(reward - current_reward) / max(temperature, 1e-9))
+                if random.random() < accept_prob:
+                    current = candidate
+                    current_reward = reward
+
+            temperature *= cooling_rate
+            if reward == 0.0:
+                self.logger.info("Collision found! Terminating search early.")
+                break
+
+        if self.best_solution is None:
+            raise ValueError("No valid solution found during Simulated Annealing")
+        return list(self.best_solution), float(self.best_reward)
+
+    @SearchMethodRegistry.register('bo')
+    @search_method_decorator('bo')
+    def search_bo(
+        self,
+        iterations: Optional[int] = None,
+        initial_samples: Optional[int] = None,
+        candidate_pool: Optional[int] = None,
+        exploration: Optional[float] = None,
+    ) -> Tuple[List[float], float]:
+        """Bayesian Optimization using a lightweight RBF surrogate and UCB acquisition."""
+        if iterations is None:
+            iterations = self.num_iterations
+        if initial_samples is None:
+            initial_samples = self.bo_initial_samples
+        if candidate_pool is None:
+            candidate_pool = self.bo_candidate_pool
+        if exploration is None:
+            exploration = self.bo_exploration
+
+        lb, ub = self._bounds_arrays()
+        self.logger.info(f"Starting Bayesian Optimization with {iterations} evaluations")
+        self.logger.info(
+            f"BO parameters: initial_samples={initial_samples}, candidate_pool={candidate_pool}, exploration={exploration}"
+        )
+        self.progress_logger.start_experiment(iterations)
+
+        observed_x: List[List[float]] = []
+        observed_y: List[float] = []
+        warmup = max(1, min(initial_samples, iterations))
+
+        for step in range(iterations):
+            if self.should_exit:
+                self.logger.info("Bayesian Optimization terminated by user")
+                break
+
+            if len(observed_x) < warmup:
+                candidate = self._sample_uniform_parameters()
+            else:
+                candidates = np.random.uniform(lb, ub, size=(candidate_pool, len(lb)))
+                mean, std = self._rbf_surrogate_predict(
+                    np.array(observed_x, dtype=float),
+                    np.array(observed_y, dtype=float),
+                    candidates,
+                )
+                acquisition = mean - float(exploration) * std
+                candidate = candidates[int(np.argmin(acquisition))]
+
+            reward = self._evaluate_scenario(candidate.tolist())
+            finite_reward = float(reward)
+            if math.isfinite(finite_reward):
+                observed_x.append(candidate.tolist())
+                observed_y.append(finite_reward)
+            else:
+                self.logger.warning("Skipping non-finite Bayesian Optimization observation: %s", reward)
+
+            if reward == 0.0:
+                self.logger.info("Collision found! Terminating search early.")
+                break
+
+        if self.best_solution is None:
+            raise ValueError("No valid solution found during Bayesian Optimization")
+        return list(self.best_solution), float(self.best_reward)
 
     def run_search(self) -> Tuple[List[float], float]:
         """
@@ -1037,8 +1459,13 @@ class ScenarioFuzzer:
         Returns:
             Tuple of (best_parameters, best_reward)
         """
-        if not self._detected_parameters:
+        if not self._detected_parameters and self.search_method != "random":
             raise ValueError("No parameters detected for fuzzing. Check the route XML file.")
+        if not self._detected_parameters:
+            self.logger.info(
+                "No fuzzable parameters detected; treating route as a route-only "
+                "simulation smoke."
+            )
         
         self.logger.info(f"Starting fuzzing with method: {self.search_method}")
         self.logger.info(f"Route: {self.route_file}, Route ID: {self.route_id}")
@@ -1090,7 +1517,7 @@ class ScenarioFuzzer:
             # Kill any processes using CARLA ports
             for port in [2000, 2001, 2002, 8000, 8001, 8002]:
                 cmd = ["fuser", "-k", f"{port}/tcp"]
-                subprocess.run(cmd, capture_output=True, check=False, stderr=subprocess.DEVNULL)
+                subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
         except Exception as e:
             self.logger.debug(f"Error killing port processes: {e}")
                 
@@ -1156,11 +1583,76 @@ class ScenarioFuzzer:
     def is_carla_responsive(self) -> bool:
         """Check if Carla is running and responsive."""
         try:
+            with socket.create_connection(("127.0.0.1", 2000), timeout=2.0):
+                return True
+        except OSError:
+            pass
+
+        if self.carla_process is not None and self.carla_process.poll() is not None:
+            self.logger.warning(
+                "CARLA launcher exited before port 2000 became responsive "
+                f"(exit code: {self.carla_process.returncode})"
+            )
+            return False
+
+        try:
             result = subprocess.run(["pgrep", "-f", "CarlaUE4"], 
                                  capture_output=True, check=False)
-            return result.returncode == 0
+            if result.returncode == 0:
+                self.logger.debug("CARLA process exists but port 2000 is not accepting connections")
+            return False
         except Exception:
             return False
+
+    def _runtime_logs_dir(self) -> Path:
+        log_dir = self.output_dir / "runtime_logs"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        return log_dir
+
+    def _simulation_run_dir(self, run_num: int) -> Path:
+        run_dir = self.output_dir / "runs" / f"run_{run_num:04d}"
+        run_dir.mkdir(parents=True, exist_ok=True)
+        return run_dir
+
+    def _terminate_process_group(self, process: subprocess.Popen, grace_seconds: float = 5.0):
+        """Terminate a process group started with start_new_session=True."""
+        try:
+            pgid = os.getpgid(process.pid)
+        except ProcessLookupError:
+            pgid = process.pid
+
+        try:
+            os.killpg(pgid, signal.SIGTERM)
+        except ProcessLookupError:
+            return
+
+        try:
+            process.wait(timeout=grace_seconds)
+        except subprocess.TimeoutExpired:
+            pass
+
+        if not self._process_group_exists(pgid):
+            return
+
+        try:
+            os.killpg(pgid, signal.SIGKILL)
+        except ProcessLookupError:
+            return
+        try:
+            process.wait(timeout=grace_seconds)
+        except subprocess.TimeoutExpired:
+            self.logger.warning("Timed-out simulation process group did not exit after SIGKILL")
+        if self._process_group_exists(pgid):
+            self.logger.warning("Simulation process group may still have live members after SIGKILL")
+
+    def _process_group_exists(self, pgid: int) -> bool:
+        try:
+            os.killpg(pgid, 0)
+            return True
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
             
     def start_carla(self):
         """Start Carla simulator."""
@@ -1169,6 +1661,7 @@ class ScenarioFuzzer:
         # Kill any existing instances more thoroughly
         self.logger.info("Cleaning up any existing CARLA processes...")
         self.kill_carla_processes(force=True)
+        self.carla_process = None
         
         # Apollo-specific container check
         if self.agent == "apollo":
@@ -1187,31 +1680,43 @@ class ScenarioFuzzer:
             cmd.append("-RenderOffScreen")
             
         try:
+            carla_log_path = self._runtime_logs_dir() / f"carla_start_{datetime.now().strftime('%Y%m%d_%H%M%S')}.log"
+            self.logger.info(f"CARLA startup log: {carla_log_path}")
+
             # Start Carla
-            self.carla_process = subprocess.Popen(
-                cmd, 
-                cwd=str(self.carla_path),
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                preexec_fn=os.setsid  # Create new process group
-            )
+            with carla_log_path.open("ab") as carla_log:
+                self.carla_process = subprocess.Popen(
+                    cmd,
+                    cwd=str(self.carla_path),
+                    stdout=carla_log,
+                    stderr=subprocess.STDOUT,
+                    start_new_session=True,
+                )
             
             self.carla_running = True
             self.runs_since_restart = 0
             
-            # Wait longer for initialization, especially for Apollo
-            initialization_time = 20 if self.agent == "apollo" else 15
-            self.logger.info(f"Waiting for Carla to initialize ({initialization_time}s)...")
-            time.sleep(initialization_time)
-            
-            # Check if CARLA is actually running
-            if not self.is_carla_responsive():
-                raise Exception("CARLA failed to start properly")
-            
-            self.logger.info(f"CARLA started successfully for {self.agent} agent")
-            return True
+            # Wait for a real simulator listener, not only a process name.
+            initialization_timeout = 90 if self.agent == "apollo" else 60
+            self.logger.info(f"Waiting for CARLA to become responsive (up to {initialization_timeout}s)...")
+            deadline = time.monotonic() + initialization_timeout
+            while time.monotonic() < deadline:
+                if self.is_carla_responsive():
+                    self.logger.info(f"CARLA started successfully for {self.agent} agent")
+                    return True
+                if self.carla_process is not None and self.carla_process.poll() is not None:
+                    raise Exception(
+                        "CARLA launcher exited before port 2000 opened "
+                        f"(exit code: {self.carla_process.returncode}); see {carla_log_path}"
+                    )
+                time.sleep(2)
+
+            raise Exception(f"CARLA failed to open port 2000; see {carla_log_path}")
             
         except Exception as e:
+            if self.carla_process is not None:
+                self._terminate_process_group(self.carla_process)
+            self.carla_running = False
             self.logger.error(f"Failed to start Carla: {e}")
             return False
             
@@ -1230,50 +1735,67 @@ class ScenarioFuzzer:
         # Prepare environment
         env = os.environ.copy()
         env["CURRENT_RUN_NUMBER"] = str(run_num)
+        run_dir = self._simulation_run_dir(run_num)
+        if getattr(self, "record_video", False):
+            frame_dir = self._prepare_video_frame_dir(run_num)
+            env["CAPCO_VIDEO_FRAME_DIR"] = str(frame_dir)
+            env["CAPCO_VIDEO_SENSOR_ID"] = self._video_sensor_id()
+            env["CAPCO_VIDEO_FRAME_STRIDE"] = str(self.video_frame_stride)
+            env["CAPCO_VIDEO_MAX_FRAMES"] = str(max(1, self.timeout_seconds * self.video_fps))
         
         # Prepare command based on agent type
         if self.agent == "apollo":
             simulate_script = self.script_dir / "simulate_apollo.sh"
+            env["CAPCO_APOLLO_AGENT_LOG"] = str(run_dir / "apollo_agent.log")
+            apply_apollo_route_runtime_defaults(env, self.route_file)
+            self.logger.info(f"Apollo agent log: {env['CAPCO_APOLLO_AGENT_LOG']}")
         else:  # Default to BA agent
             simulate_script = self.script_dir / "simulate_ba.sh"
         
         cmd = ["bash", str(simulate_script), str(self.route_id), self.route_file]
+        stdout_path = run_dir / "simulation_stdout.log"
+        stderr_path = run_dir / "simulation_stderr.log"
+        self.logger.info(f"Simulation stdout log: {stdout_path}")
+        self.logger.info(f"Simulation stderr log: {stderr_path}")
         
         try:
-            # Run with timeout
-            result = subprocess.run(
-                cmd,
-                cwd=str(self.script_dir),
-                env=env,
-                timeout=self.timeout_seconds,
-                capture_output=True,
-                text=True
-            )
+            with stdout_path.open("w", encoding="utf-8") as stdout_log, stderr_path.open("w", encoding="utf-8") as stderr_log:
+                process = subprocess.Popen(
+                    cmd,
+                    cwd=str(self.script_dir),
+                    env=env,
+                    stdout=stdout_log,
+                    stderr=stderr_log,
+                    text=True,
+                    start_new_session=True,
+                )
+
+                try:
+                    returncode = process.wait(timeout=self.timeout_seconds)
+                except subprocess.TimeoutExpired:
+                    self.logger.error(f"Simulation TIMED OUT after {self.timeout_seconds} seconds!")
+                    self._terminate_process_group(process)
+
+                    # Apollo-specific timeout recovery
+                    if self.agent == "apollo":
+                        self.logger.info("Restarting Apollo container due to timeout...")
+                        self._restart_apollo_container()
+
+                    return 124
             
-            if result.returncode == 0:
+            if returncode == 0:
                 self.logger.info("Simulation completed successfully.")
                 return 0
             else:
-                self.logger.error(f"Simulation failed with exit code {result.returncode}")
-                if result.stderr:
-                    self.logger.debug(f"Error output: {result.stderr}")
+                self.logger.error(f"Simulation failed with exit code {returncode}; see {stderr_path}")
                 
                 # Apollo-specific error recovery
                 if self.agent == "apollo":
                     self.logger.info("Attempting Apollo container restart due to simulation failure...")
                     self._restart_apollo_container()
                 
-                return result.returncode
+                return returncode
                 
-        except subprocess.TimeoutExpired:
-            self.logger.error(f"Simulation TIMED OUT after {self.timeout_seconds} seconds!")
-            
-            # Apollo-specific timeout recovery
-            if self.agent == "apollo":
-                self.logger.info("Restarting Apollo container due to timeout...")
-                self._restart_apollo_container()
-            
-            return 124  # Timeout exit code
         except Exception as e:
             self.logger.error(f"Error running simulation: {e}")
             
@@ -1284,22 +1806,270 @@ class ScenarioFuzzer:
             
             return 1
 
-    def process_epoch_result(self, run_num: int) -> Dict:
-        """Process epoch_result.json and extract key experiment data."""
-        epoch_file = self.script_dir / "epoch_result.json"
-        
-        if not epoch_file.exists():
-            self.logger.warning(f"No epoch_result.json found for run {run_num}")
-            result = {
-                'run_number': run_num,
+    def _video_sensor_id(self) -> str:
+        return "rgb-6-osg" if self.agent == "apollo" else "Left"
+
+    def _prepare_video_frame_dir(self, run_num: int) -> Path:
+        frame_dir = self.output_dir / "video_frames" / f"run_{run_num:04d}"
+        if frame_dir.exists():
+            shutil.rmtree(frame_dir, ignore_errors=True)
+        frame_dir.mkdir(parents=True, exist_ok=True)
+        return frame_dir
+
+    def _create_simulation_video(self) -> Optional[Path]:
+        if not getattr(self, "record_video", False):
+            return None
+
+        frames_root = self.output_dir / "video_frames"
+        if not frames_root.exists():
+            self.logger.info("No video frames captured; skipping simulation video generation.")
+            return None
+
+        frames = sorted(
+            path for path in frames_root.glob("run_*/frame_*.png")
+            if path.is_file()
+        )
+        if not frames:
+            self.logger.info("No video frames captured; skipping simulation video generation.")
+            if not self._preserve_video_frames_on_failure():
+                shutil.rmtree(frames_root, ignore_errors=True)
+            return None
+
+        ffmpeg_path = shutil.which("ffmpeg")
+        if not ffmpeg_path:
+            self.logger.warning("ffmpeg is not available; simulation video will not be generated.")
+            if not self._preserve_video_frames_on_failure():
+                shutil.rmtree(frames_root, ignore_errors=True)
+            return None
+
+        videos_dir = self.output_dir / "videos"
+        videos_dir.mkdir(parents=True, exist_ok=True)
+        encoded_any = False
+
+        for run_dir in sorted(path for path in frames_root.glob("run_*") if path.is_dir()):
+            run_frames = sorted(path for path in run_dir.glob("frame_*.png") if path.is_file())
+            if not run_frames:
+                continue
+            output_path = videos_dir / f"{run_dir.name}.mp4"
+            if self._encode_video_from_frames(ffmpeg_path, run_frames, output_path, run_dir / "_encode"):
+                encoded_any = True
+
+        combined_output = self.output_dir / "simulation.mp4"
+        combined_ok = self._encode_video_from_frames(
+            ffmpeg_path,
+            frames,
+            combined_output,
+            frames_root / "_encode_combined",
+        )
+
+        if not combined_ok and not encoded_any:
+            if not self._preserve_video_frames_on_failure():
+                shutil.rmtree(frames_root, ignore_errors=True)
+            return None
+
+        shutil.rmtree(frames_root, ignore_errors=True)
+        return combined_output if combined_ok else None
+
+    def _encode_video_from_frames(
+        self,
+        ffmpeg_path: str,
+        frames: List[Path],
+        output_path: Path,
+        staging_dir: Path,
+    ) -> bool:
+        if staging_dir.exists():
+            shutil.rmtree(staging_dir, ignore_errors=True)
+        staging_dir.mkdir(parents=True, exist_ok=True)
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_output_path = output_path.with_name(f"{output_path.stem}.tmp{output_path.suffix}")
+
+        try:
+            for index, frame in enumerate(frames):
+                link_path = staging_dir / f"frame_{index:06d}.png"
+                try:
+                    os.symlink(frame.resolve(), link_path)
+                except OSError:
+                    shutil.copy2(frame, link_path)
+
+            cmd = [
+                ffmpeg_path,
+                "-y",
+                "-hide_banner",
+                "-loglevel", "error",
+                "-framerate", str(self.video_fps),
+                "-i", str(staging_dir / "frame_%06d.png"),
+                "-an",
+                "-c:v", "libx264",
+                "-pix_fmt", "yuv420p",
+                "-movflags", "+faststart",
+                str(tmp_output_path),
+            ]
+            result = subprocess.run(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                check=False,
+            )
+            if result.returncode != 0:
+                self.logger.warning("ffmpeg failed to create simulation video %s: %s", output_path, result.stderr.strip())
+                if tmp_output_path.exists():
+                    tmp_output_path.unlink()
+                return False
+
+            tmp_output_path.replace(output_path)
+            self.logger.info(f"Simulation video saved to: {output_path}")
+            return True
+        finally:
+            if staging_dir.exists():
+                shutil.rmtree(staging_dir, ignore_errors=True)
+
+    def _preserve_video_frames_on_failure(self) -> bool:
+        return os.environ.get("CAPCO_PRESERVE_VIDEO_FRAMES_ON_FAILURE", "").lower() in {"1", "true", "yes"}
+
+    def _empty_epoch_result(self, run_num: int) -> Dict:
+        """Return an invalid result shape with consistent keys."""
+        result = {
+            'run_number': run_num,
+            'collision_flag': None,
+            'min_ttc': None,
+            'distance': None,
+            'ego_x': None, 'ego_y': None, 'ego_velocity': None, 'ego_yaw': None,
+            'npc_x': None, 'npc_y': None, 'npc_velocity': None, 'npc_yaw': None,
+            'leaderboard_success': None,
+            'leaderboard_entry_status': None,
+            'leaderboard_status': None,
+            'leaderboard_route_score': None,
+            'leaderboard_failure_reason': None,
+            'simulation_exit_code': None,
+            'valid_result': False,
+            'invalid_reason': None,
+        }
+        result.update(self._scenario_metadata_fields())
+        return result
+
+    def _scenario_metadata_fields(self) -> Dict[str, Any]:
+        """Return static scenario metadata without candidate parameter fields."""
+        return {
+            key: value
+            for key, value in getattr(self, "scenario_parameters", {}).items()
+            if not key.startswith("param_")
+        }
+
+    def _is_valid_simulation_result(self, result: Dict, run_status: int) -> bool:
+        """Return whether a run produced usable simulator metrics."""
+        if run_status != 0:
+            return False
+        if result.get('leaderboard_success') is False:
+            return False
+        if self._is_route_only_leaderboard_success(result):
+            return True
+        return any(
+            result.get(key) is not None
+            for key in ('collision_flag', 'min_ttc', 'distance')
+        )
+
+    def _is_route_only_leaderboard_success(self, result: Dict) -> bool:
+        """Return whether Leaderboard proved a no-scenario route-only run passed."""
+        route_only = (
+            not getattr(self, "_detected_parameters", {})
+            and not getattr(self, "_search_bounds", [])
+        )
+        if not route_only:
+            return False
+
+        entry_status = result.get('leaderboard_entry_status')
+        return (
+            result.get('leaderboard_success') is True
+            and entry_status in (None, "Finished")
+        )
+
+    def _invalid_result_reason(self, result: Dict, run_status: int) -> str:
+        if run_status != 0:
+            return f"simulation exited with code {run_status}"
+        if result.get('leaderboard_success') is False:
+            status = result.get('leaderboard_status') or "unknown"
+            return f"leaderboard route failed with status {status}"
+        if self._is_route_only_leaderboard_success(result):
+            return "valid route-only leaderboard result"
+        return "missing epoch metrics"
+
+    def _read_leaderboard_result(self) -> Dict[str, Any]:
+        """Read the leaderboard checkpoint and summarize route validity."""
+        results_file = self.project_root / "dependencies" / "leaderboard" / "results.json"
+        if not results_file.exists():
+            return {}
+
+        try:
+            with open(results_file, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except (json.JSONDecodeError, OSError) as e:
+            self.logger.warning(f"Unable to read leaderboard results from {results_file}: {e}")
+            return {
+                'leaderboard_success': False,
+                'leaderboard_entry_status': None,
+                'leaderboard_status': 'Invalid leaderboard results',
+                'leaderboard_route_score': None,
+                'leaderboard_failure_reason': str(e),
+            }
+
+        checkpoint = data.get("_checkpoint", {})
+        records = checkpoint.get("records") or []
+        record = records[-1] if records else {}
+        global_record = checkpoint.get("global_record") or {}
+        scores = record.get("scores") or {}
+        global_scores = global_record.get("scores_mean") or {}
+        infractions = record.get("infractions") or {}
+
+        status = record.get("status") or global_record.get("status")
+        route_score = scores.get("score_route", global_scores.get("score_route"))
+        failure_reasons = []
+        for entries in infractions.values():
+            if isinstance(entries, list):
+                failure_reasons.extend(str(entry) for entry in entries)
+
+        valid_statuses = {"Completed", "Perfect"}
+        leaderboard_success = status in valid_statuses if status else None
+
+        return {
+            'leaderboard_success': leaderboard_success,
+            'leaderboard_entry_status': data.get("entry_status"),
+            'leaderboard_status': status,
+            'leaderboard_route_score': route_score,
+            'leaderboard_failure_reason': "; ".join(failure_reasons) if failure_reasons else None,
+        }
+
+    def _apply_leaderboard_validity(self, result: Dict, leaderboard_result: Dict[str, Any]) -> Dict:
+        """Mark simulation metrics invalid when the leaderboard route failed."""
+        if not leaderboard_result:
+            return result
+
+        result.update(leaderboard_result)
+        if leaderboard_result.get('leaderboard_success') is False:
+            self.logger.warning(
+                "Leaderboard route failed; marking epoch metrics invalid. "
+                f"Status: {leaderboard_result.get('leaderboard_status')}"
+            )
+            result.update({
                 'collision_flag': None,
                 'min_ttc': None,
                 'distance': None,
                 'ego_x': None, 'ego_y': None, 'ego_velocity': None, 'ego_yaw': None,
-                'npc_x': None, 'npc_y': None, 'npc_velocity': None, 'npc_yaw': None
-            }
-            result.update(self.scenario_parameters)
-            return result
+                'npc_x': None, 'npc_y': None, 'npc_velocity': None, 'npc_yaw': None,
+            })
+        elif self._is_route_only_leaderboard_success(result):
+            result['collision_flag'] = False
+
+        return result
+
+    def process_epoch_result(self, run_num: int) -> Dict:
+        """Process epoch_result.json and extract key experiment data."""
+        epoch_file = self.script_dir / "epoch_result.json"
+        leaderboard_result = self._read_leaderboard_result()
+        
+        if not epoch_file.exists():
+            self.logger.warning(f"No epoch_result.json found for run {run_num}")
+            return self._apply_leaderboard_validity(self._empty_epoch_result(run_num), leaderboard_result)
         
         try:
             with open(epoch_file, 'r') as f:
@@ -1312,15 +2082,25 @@ class ScenarioFuzzer:
                 'min_ttc': data.get('min_ttc', None),
                 'distance': data.get('distance', None),
                 'ego_x': None, 'ego_y': None, 'ego_velocity': None, 'ego_yaw': None,
-                'npc_x': None, 'npc_y': None, 'npc_velocity': None, 'npc_yaw': None
+                'npc_x': None, 'npc_y': None, 'npc_velocity': None, 'npc_yaw': None,
+                'leaderboard_success': None,
+                'leaderboard_entry_status': None,
+                'leaderboard_status': None,
+                'leaderboard_route_score': None,
+                'leaderboard_failure_reason': None,
+                'simulation_exit_code': None,
+                'valid_result': False,
+                'invalid_reason': None,
             }
             
-            # Add scenario parameters to the result
-            result.update(self.scenario_parameters)
+            # Add static scenario metadata. Candidate parameters are attached
+            # by _evaluate_scenario so failed rows cannot inherit stale XML values.
+            result.update(self._scenario_metadata_fields())
+            result = self._apply_leaderboard_validity(result, leaderboard_result)
             
             # Extract collision status if available
             collision_status = data.get('collision_status', {})
-            if collision_status:
+            if collision_status and result.get('leaderboard_success') is not False:
                 ego_data = collision_status.get('EGO', [])
                 npc_data = collision_status.get('NPC', [])
                 
@@ -1363,28 +2143,10 @@ class ScenarioFuzzer:
             
         except json.JSONDecodeError as e:
             self.logger.error(f"Error parsing epoch_result.json for run {run_num}: {e}")
-            result = {
-                'run_number': run_num,
-                'collision_flag': None,
-                'min_ttc': None,
-                'distance': None,
-                'ego_x': None, 'ego_y': None, 'ego_velocity': None, 'ego_yaw': None,
-                'npc_x': None, 'npc_y': None, 'npc_velocity': None, 'npc_yaw': None
-            }
-            result.update(self.scenario_parameters)
-            return result
+            return self._apply_leaderboard_validity(self._empty_epoch_result(run_num), leaderboard_result)
         except Exception as e:
             self.logger.error(f"Unexpected error processing epoch_result.json for run {run_num}: {e}")
-            result = {
-                'run_number': run_num,
-                'collision_flag': None,
-                'min_ttc': None,
-                'distance': None,
-                'ego_x': None, 'ego_y': None, 'ego_velocity': None, 'ego_yaw': None,
-                'npc_x': None, 'npc_y': None, 'npc_velocity': None, 'npc_yaw': None
-            }
-            result.update(self.scenario_parameters)
-            return result
+            return self._apply_leaderboard_validity(self._empty_epoch_result(run_num), leaderboard_result)
 
     def save_results_to_csv(self):
         """Save all experiment results to a CSV file including scenario parameters."""
@@ -1400,16 +2162,41 @@ class ScenarioFuzzer:
                 base_fieldnames = [
                     'run_number', 'collision_flag', 'min_ttc', 'distance',
                     'ego_x', 'ego_y', 'ego_velocity', 'ego_yaw',
-                    'npc_x', 'npc_y', 'npc_velocity', 'npc_yaw'
+                    'npc_x', 'npc_y', 'npc_velocity', 'npc_yaw',
+                    'leaderboard_success', 'leaderboard_entry_status',
+                    'leaderboard_status', 'leaderboard_route_score',
+                    'leaderboard_failure_reason', 'simulation_exit_code',
+                    'valid_result', 'invalid_reason'
                 ]
                 
-                # Add scenario parameter columns dynamically
+                # Add scenario and candidate parameter columns dynamically.
                 scenario_fieldnames = []
-                if self.scenario_parameters:
-                    # Order scenario columns consistently
-                    scenario_keys = ['scenario_name', 'scenario_type'] + [k for k in sorted(self.scenario_parameters.keys()) 
-                                                                         if k not in ['scenario_name', 'scenario_type']]
-                    scenario_fieldnames = scenario_keys
+                for key in ['scenario_name', 'scenario_type']:
+                    if key in self.scenario_parameters or any(key in result for result in self.experiment_results):
+                        scenario_fieldnames.append(key)
+
+                ordered_param_fields = [
+                    f"param_{param_name}"
+                    for param_name in getattr(self, "_param_names", [])
+                ]
+                result_param_fields = sorted(
+                    key
+                    for result in self.experiment_results
+                    for key in result
+                    if key.startswith("param_")
+                )
+                scenario_param_fields = sorted(
+                    key
+                    for key in self.scenario_parameters
+                    if key.startswith("param_")
+                )
+                for key in ordered_param_fields + scenario_param_fields + result_param_fields:
+                    if key not in scenario_fieldnames:
+                        scenario_fieldnames.append(key)
+
+                for key in sorted(self.scenario_parameters.keys()):
+                    if key not in ['scenario_name', 'scenario_type'] and not key.startswith("param_"):
+                        scenario_fieldnames.append(key)
                 
                 # Combine all fieldnames
                 fieldnames = base_fieldnames + scenario_fieldnames
@@ -1418,14 +2205,20 @@ class ScenarioFuzzer:
                 writer.writeheader()
                 
                 for result in self.experiment_results:
-                    writer.writerow(result)
+                    writer.writerow({key: result.get(key) for key in fieldnames})
             
             self.logger.info(f"Experiment results saved to: {csv_file}")
             
             # Print summary statistics including scenario info
             total_runs = len(self.experiment_results)
+            valid_runs = sum(1 for r in self.experiment_results if r.get('valid_result') is True)
             collisions = sum(1 for r in self.experiment_results if r['collision_flag'] is True)
-            collision_rate = (collisions / total_runs * 100) if total_runs > 0 else 0
+            collision_rate = (collisions / valid_runs * 100) if valid_runs > 0 else 0
+            successful_runs = sum(
+                1
+                for r in self.experiment_results
+                if r.get('valid_result') is True and r.get('collision_flag') is not True
+            )
             
             self.logger.info("=" * 60)
             self.logger.info("EXPERIMENT SUMMARY:")
@@ -1434,9 +2227,10 @@ class ScenarioFuzzer:
                 self.logger.info(f"Scenario: {self.scenario_parameters.get('scenario_name', 'Unknown')}")
                 self.logger.info(f"Scenario Type: {self.scenario_parameters.get('scenario_type', 'Unknown')}")
             self.logger.info(f"Total runs: {total_runs}")
+            self.logger.info(f"Valid runs: {valid_runs}")
             self.logger.info(f"Collisions: {collisions}")
             self.logger.info(f"Collision rate: {collision_rate:.1f}%")
-            self.logger.info(f"Successful runs: {total_runs - collisions}")
+            self.logger.info(f"Successful runs: {successful_runs}")
             self.logger.info("=" * 60)
             
         except Exception as e:
@@ -1445,15 +2239,7 @@ class ScenarioFuzzer:
     def clear_existing_logs(self):
         """Clear existing log files to prevent mixing with previous experiments."""
         self.logger.info("Clearing existing log files...")
-        
-        # Clear epoch result file from previous runs
-        epoch_file = self.script_dir / "epoch_result.json"
-        if epoch_file.exists():
-            try:
-                epoch_file.unlink()
-                self.logger.debug("Removed previous epoch_result.json")
-            except Exception as e:
-                self.logger.debug(f"Could not remove epoch_result.json: {e}")
+        self._clear_runtime_result_files()
         
         # Clear other output files if needed
         patterns = ["SPEC_*", "*.npy", "*.csv", "*.npz"]
@@ -1461,6 +2247,35 @@ class ScenarioFuzzer:
             for file_path in self.script_dir.glob(pattern):
                 try:
                     file_path.unlink()
+                except Exception as e:
+                    self.logger.debug(f"Could not remove {file_path}: {e}")
+
+    def _runtime_result_files(self) -> List[Path]:
+        """Return runtime files that must not leak across simulation runs."""
+        files = []
+
+        script_dir = getattr(self, "script_dir", None)
+        if script_dir is not None:
+            files.append(Path(script_dir) / "epoch_result.json")
+
+        project_root = getattr(self, "project_root", None)
+        if project_root is not None:
+            files.append(
+                Path(project_root)
+                / "dependencies"
+                / "leaderboard"
+                / "results.json"
+            )
+
+        return files
+
+    def _clear_runtime_result_files(self):
+        """Clear per-run result files before processing a new simulation run."""
+        for file_path in self._runtime_result_files():
+            if file_path.exists():
+                try:
+                    file_path.unlink()
+                    self.logger.debug(f"Removed stale runtime result file: {file_path}")
                 except Exception as e:
                     self.logger.debug(f"Could not remove {file_path}: {e}")
 
@@ -1529,12 +2344,15 @@ Examples:
     
     parser.add_argument("route_id", type=str, help="ID of the route to fuzz")
     parser.add_argument("--method", type=str, default="random", 
-                       choices=['random', 'pso', 'ga'],
+                       choices=['random', 'pso', 'ga', 'de', 'sa', 'bo'],
                        help="Search method to use (default: random)")
     parser.add_argument("--iterations", type=int, default=10,
                        help="Number of iterations/generations (default: 10)")
-    parser.add_argument("--route-file", type=str, default="default",
-                       help="Name of the route file (default: default)")
+    parser.add_argument("--route-file", type=str, default=None,
+                       help=(
+                           "Name of the route file. Defaults to default for Behavior Agent "
+                           "and capco_route1_short_no_scenarios for Apollo."
+                       ))
     parser.add_argument("--timeout", type=int, default=300,
                        help="Max seconds to wait for a simulation to complete (default: 300)")
     parser.add_argument("--headless", action="store_true",
@@ -1545,9 +2363,21 @@ Examples:
                        help="Number of runs before restarting Carla (default: 5)")
     parser.add_argument("--reward-function", type=str, default="ttc",
                        help="Reward function to use for optimization. "
-                            "Available: collision, distance, safety_margin, ttc, ttc_div_dist, weighted_multi (default: ttc)")
+                            "Available: collision, distance, safety_margin, ttc, ttc_div_dist, weighted_multi, custom (default: ttc)")
+    parser.add_argument("--reward-config-json", type=str, default=None,
+                       help="JSON object with reward-function numeric parameters.")
+    parser.add_argument("--custom-reward-formula", type=str, default=None,
+                       help="Arithmetic formula used when --reward-function custom is selected.")
     parser.add_argument("--agent", type=str, default="ba", choices=['ba', 'apollo'],
                        help="Agent type to use: 'ba' for Behavior Agent, 'apollo' for Apollo (default: ba)")
+    parser.add_argument("--output-dir", type=str, default=None,
+                       help="Optional output directory. Defaults to output/fuzzing_<route>_<id>_<method>_<timestamp>.")
+    parser.add_argument("--no-video", action="store_true",
+                       help="Disable per-experiment simulation.mp4 capture.")
+    parser.add_argument("--video-frame-stride", type=int, default=5,
+                       help="Capture one video frame per N CARLA camera frames (default: 5).")
+    parser.add_argument("--video-fps", type=int, default=10,
+                       help="Frame rate for generated simulation.mp4 (default: 10).")
     
     # PSO parameters
     parser.add_argument("--pso-pop-size", type=int, default=20,
@@ -1564,8 +2394,33 @@ Examples:
                        help="GA population size (default: 50)")
     parser.add_argument("--ga-prob-mut", type=float, default=0.1,
                        help="GA mutation probability (default: 0.1)")
+
+    # Differential Evolution parameters
+    parser.add_argument("--de-pop-size", type=int, default=20,
+                       help="Differential Evolution population size (default: 20)")
+    parser.add_argument("--de-mutation", type=float, default=0.8,
+                       help="Differential Evolution mutation factor (default: 0.8)")
+    parser.add_argument("--de-recombination", type=float, default=0.7,
+                       help="Differential Evolution crossover rate (default: 0.7)")
+
+    # Simulated Annealing parameters
+    parser.add_argument("--sa-initial-temperature", type=float, default=5.0,
+                       help="Simulated Annealing initial temperature (default: 5.0)")
+    parser.add_argument("--sa-cooling-rate", type=float, default=0.85,
+                       help="Simulated Annealing geometric cooling rate (default: 0.85)")
+    parser.add_argument("--sa-step-scale", type=float, default=0.2,
+                       help="Simulated Annealing proposal step scale (default: 0.2)")
+
+    # Bayesian Optimization parameters
+    parser.add_argument("--bo-initial-samples", type=int, default=3,
+                       help="Bayesian Optimization random warm-up evaluations (default: 3)")
+    parser.add_argument("--bo-candidate-pool", type=int, default=64,
+                       help="Bayesian Optimization candidate pool size (default: 64)")
+    parser.add_argument("--bo-exploration", type=float, default=1.0,
+                       help="Bayesian Optimization exploration weight (default: 1.0)")
     
     args = parser.parse_args()
+    args.route_file = resolve_default_route_file(args.agent, args.route_file)
     
     # Validate arguments
     if args.iterations <= 0:
@@ -1582,12 +2437,26 @@ Examples:
         print("Install with: pip install scikit-opt")
         sys.exit(1)
     
+    reward_config = {}
+    if args.reward_config_json:
+        try:
+            parsed_reward_config = json.loads(args.reward_config_json)
+            if not isinstance(parsed_reward_config, dict):
+                raise ValueError("reward config must be a JSON object")
+            reward_config = parsed_reward_config
+        except ValueError as e:
+            print(f"Error: invalid --reward-config-json: {e}")
+            sys.exit(1)
+
     # Validate reward function
     try:
-        RewardRegistry.get_function(args.reward_function)
-    except ValueError:
-        available_functions = RewardRegistry.list_functions()
-        print(f"Error: Unknown reward function '{args.reward_function}'")
+        if args.reward_function == "custom":
+            validate_custom_reward_formula(args.custom_reward_formula or "")
+        else:
+            RewardRegistry.get_function(args.reward_function)
+    except ValueError as e:
+        available_functions = RewardRegistry.list_functions() + ["custom"]
+        print(f"Error: {e}")
         print(f"Available reward functions: {available_functions}")
         sys.exit(1)
     
@@ -1603,6 +2472,10 @@ Examples:
         restart_gap=args.restart_gap,
         reward_function=args.reward_function,
         agent=args.agent,
+        output_directory=args.output_dir,
+        record_video=not args.no_video,
+        video_frame_stride=args.video_frame_stride,
+        video_fps=args.video_fps,
         # PSO parameters
         pso_pop_size=getattr(args, 'pso_pop_size', 20),
         pso_w=getattr(args, 'pso_w', 0.8),
@@ -1610,7 +2483,21 @@ Examples:
         pso_c2=getattr(args, 'pso_c2', 0.5),
         # GA parameters
         ga_pop_size=getattr(args, 'ga_pop_size', 50),
-        ga_prob_mut=getattr(args, 'ga_prob_mut', 0.1)
+        ga_prob_mut=getattr(args, 'ga_prob_mut', 0.1),
+        # DE parameters
+        de_pop_size=getattr(args, 'de_pop_size', 20),
+        de_mutation=getattr(args, 'de_mutation', 0.8),
+        de_recombination=getattr(args, 'de_recombination', 0.7),
+        # SA parameters
+        sa_initial_temperature=getattr(args, 'sa_initial_temperature', 5.0),
+        sa_cooling_rate=getattr(args, 'sa_cooling_rate', 0.85),
+        sa_step_scale=getattr(args, 'sa_step_scale', 0.2),
+        # BO parameters
+        bo_initial_samples=getattr(args, 'bo_initial_samples', 3),
+        bo_candidate_pool=getattr(args, 'bo_candidate_pool', 64),
+        bo_exploration=getattr(args, 'bo_exploration', 1.0),
+        reward_config=reward_config,
+        custom_reward_formula=args.custom_reward_formula,
     )
     
     try:
@@ -1619,7 +2506,8 @@ Examples:
         print(f"\n🎯 FUZZING COMPLETED!")
         print(f"Method: {args.method}")
         print(f"Best reward: {best_reward:.3f}")
-        print(f"Best parameters: {dict(zip(fuzzer._param_names, best_params)) if best_params else 'None'}")
+        best_parameters = dict(zip(fuzzer._param_names, best_params)) if best_params is not None else 'None'
+        print(f"Best parameters: {best_parameters}")
         print(f"Collision found: {'Yes' if best_reward == 0.0 else 'No'}")
         print(f"Results saved to: {fuzzer.output_dir}")
         

@@ -35,11 +35,20 @@ class Connection:
     
     def set_destination_tranform(self, dest_carla_trans: Transform):
         curr = trans.carla_transform_to_cyber_pose(self.ego.get_transform())
-        heading =  math.radians(-self.ego.get_transform().rotation.yaw)
+        heading = trans.carla_rotation_to_cyber_heading(self.ego.get_transform().rotation)
         dest = trans.carla_transform_to_cyber_pose(dest_carla_trans)
-        print(f'dest:{dest.position}')
         dest_x = dest.position.x
         dest_y = dest.position.y
+        route_msg = (
+            "Dreamview routing request: "
+            f"start=({curr.position.x:.3f}, {curr.position.y:.3f}, {curr.position.z:.3f}) "
+            f"heading={heading:.6f} "
+            f"end=({dest_x:.3f}, {dest_y:.3f}, {dest.position.z:.3f})"
+        )
+        if self.log:
+            self.log.info(route_msg)
+        else:
+            log.info(route_msg)
         res = self.ws.send(
             json.dumps(
                 {

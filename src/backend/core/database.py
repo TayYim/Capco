@@ -5,9 +5,8 @@ Optional SQLite database for storing experiment metadata,
 results, and historical data.
 """
 
-from sqlalchemy import create_engine, Column, Integer, String, DateTime, Text, Float, Boolean
-from sqlalchemy.ext.declarative import declarative_base
-from sqlalchemy.orm import sessionmaker, Session
+from sqlalchemy import create_engine, Column, Integer, String, DateTime, Text, Float, Boolean, inspect, text
+from sqlalchemy.orm import sessionmaker, Session, declarative_base
 from sqlalchemy.sql import func
 from datetime import datetime
 from typing import Optional
@@ -53,6 +52,9 @@ class ExperimentRecord(Base):
     pso_c2 = Column(Float, nullable=True)
     ga_pop_size = Column(Integer, nullable=True)
     ga_prob_mut = Column(Float, nullable=True)
+    search_parameters = Column(Text, nullable=True)
+    reward_config = Column(Text, nullable=True)
+    custom_reward_formula = Column(Text, nullable=True)
     
     # Status and timing
     status = Column(String, default="created")  # created, running, completed, failed, stopped
@@ -83,48 +85,36 @@ def create_tables():
 
 def migrate_database():
     """Apply database migrations for schema updates."""
+    migrations = [
+        ("route_name", "ALTER TABLE experiments ADD COLUMN route_name TEXT"),
+        ("total_scenarios", "ALTER TABLE experiments ADD COLUMN total_scenarios INTEGER"),
+        (
+            "scenarios_this_iteration",
+            "ALTER TABLE experiments ADD COLUMN scenarios_this_iteration INTEGER DEFAULT 0",
+        ),
+        ("search_parameters", "ALTER TABLE experiments ADD COLUMN search_parameters TEXT"),
+        ("reward_config", "ALTER TABLE experiments ADD COLUMN reward_config TEXT"),
+        ("custom_reward_formula", "ALTER TABLE experiments ADD COLUMN custom_reward_formula TEXT"),
+    ]
+
     try:
-        # Check if route_name column exists, if not add it
+        existing_columns = {
+            column["name"] for column in inspect(engine).get_columns("experiments")
+        }
         db = SessionLocal()
         try:
-            # Try to query the column - if it fails, we need to add it
-            db.execute("SELECT route_name FROM experiments LIMIT 1")
-            logger.info("Route name column already exists")
-        except Exception:
-            # Column doesn't exist, add it
-            try:
-                # Use text() for raw SQL in SQLAlchemy 2.0+
-                from sqlalchemy import text
-                db.execute(text("ALTER TABLE experiments ADD COLUMN route_name TEXT"))
-                db.commit()
-                logger.info("Successfully added route_name column to experiments table")
-            except Exception as e:
-                logger.warning(f"Failed to add route_name column: {e}")
-                # Continue without the column - older experiments won't have route names
-                
-        # Check for other potential missing columns and add them if needed
-        try:
-            db.execute("SELECT total_scenarios FROM experiments LIMIT 1")
-        except Exception:
-            try:
-                from sqlalchemy import text
-                db.execute(text("ALTER TABLE experiments ADD COLUMN total_scenarios INTEGER"))
-                db.commit()
-                logger.info("Successfully added total_scenarios column")
-            except Exception as e:
-                logger.warning(f"Failed to add total_scenarios column: {e}")
-                
-        try:
-            db.execute("SELECT scenarios_this_iteration FROM experiments LIMIT 1")
-        except Exception:
-            try:
-                from sqlalchemy import text
-                db.execute(text("ALTER TABLE experiments ADD COLUMN scenarios_this_iteration INTEGER DEFAULT 0"))
-                db.commit()
-                logger.info("Successfully added scenarios_this_iteration column")
-            except Exception as e:
-                logger.warning(f"Failed to add scenarios_this_iteration column: {e}")
-                
+            for column_name, alter_sql in migrations:
+                if column_name in existing_columns:
+                    logger.info("%s column already exists", column_name)
+                    continue
+
+                try:
+                    db.execute(text(alter_sql))
+                    db.commit()
+                    logger.info("Successfully added %s column", column_name)
+                except Exception as e:
+                    db.rollback()
+                    logger.warning(f"Failed to add {column_name} column: {e}")
         finally:
             db.close()
     except Exception as e:
@@ -242,4 +232,4 @@ def delete_experiment_record(experiment_id: str) -> bool:
             return True
         return False
     finally:
-        db.close() 
+        db.close()

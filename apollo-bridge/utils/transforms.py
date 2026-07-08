@@ -129,9 +129,13 @@ def carla_rotation_to_rpy(carla_rotation):
     """
     roll = math.radians(carla_rotation.roll)
     pitch = -math.radians(carla_rotation.pitch)
-    yaw = -math.radians(carla_rotation.yaw + 90)
+    yaw = carla_rotation_to_cyber_heading(carla_rotation)
 
     return (roll, pitch, yaw)
+
+
+def carla_rotation_to_cyber_heading(carla_rotation):
+    return math.radians(-carla_rotation.yaw)
 
 
 def carla_rotation_to_cyber_quaternion(carla_rotation):

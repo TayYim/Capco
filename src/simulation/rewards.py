@@ -25,11 +25,213 @@ Adding New Reward Functions:
         pass
 """
 
-from typing import Dict, Callable, List
+from typing import Dict, Callable, List, Any, Set
+import ast
 import math
 import logging
 
 logger = logging.getLogger(__name__)
+
+CUSTOM_REWARD_VARIABLES: Set[str] = {
+    "collision_flag",
+    "min_ttc",
+    "distance",
+    "ego_velocity",
+    "npc_velocity",
+    "simulation_exit_code",
+    "valid_result",
+    "run_number",
+}
+
+_ALLOWED_FUNCTIONS = {
+    "abs": abs,
+    "min": min,
+    "max": max,
+    "sqrt": math.sqrt,
+    "log": math.log,
+    "exp": math.exp,
+    "clamp": lambda value, lower, upper: max(lower, min(upper, value)),
+}
+
+_ALLOWED_AST_NODES = (
+    ast.Expression,
+    ast.BinOp,
+    ast.UnaryOp,
+    ast.Call,
+    ast.Name,
+    ast.Load,
+    ast.Constant,
+    ast.Add,
+    ast.Sub,
+    ast.Mult,
+    ast.Div,
+    ast.Pow,
+    ast.Mod,
+    ast.UAdd,
+    ast.USub,
+)
+
+
+class _FormulaValidator(ast.NodeVisitor):
+    def __init__(self):
+        self.node_count = 0
+
+    def generic_visit(self, node):
+        self.node_count += 1
+        if self.node_count > 100:
+            raise ValueError("Custom reward formula is too complex")
+        if not isinstance(node, _ALLOWED_AST_NODES):
+            raise ValueError(f"Unsupported expression element: {type(node).__name__}")
+        super().generic_visit(node)
+
+    def visit_Name(self, node: ast.Name):
+        if node.id not in CUSTOM_REWARD_VARIABLES and node.id not in _ALLOWED_FUNCTIONS:
+            raise ValueError(f"Unknown reward variable or function: {node.id}")
+        self.generic_visit(node)
+
+    def visit_Call(self, node: ast.Call):
+        if not isinstance(node.func, ast.Name) or node.func.id not in _ALLOWED_FUNCTIONS:
+            raise ValueError("Only allowlisted functions can be called")
+        if node.keywords:
+            raise ValueError("Keyword arguments are not supported in reward formulas")
+        arg_count = len(node.args)
+        if node.func.id in {"abs", "sqrt", "log", "exp"} and arg_count != 1:
+            raise ValueError(f"{node.func.id}() expects exactly one argument")
+        if node.func.id in {"min", "max"} and arg_count < 1:
+            raise ValueError(f"{node.func.id}() expects at least one argument")
+        if node.func.id == "clamp" and arg_count != 3:
+            raise ValueError("clamp() expects exactly three arguments")
+        self.generic_visit(node)
+
+
+def validate_custom_reward_formula(formula: str) -> ast.Expression:
+    """Validate and parse a user reward formula without executing it."""
+    if not formula or not formula.strip():
+        raise ValueError("Custom reward formula is required")
+    if len(formula) > 500:
+        raise ValueError("Custom reward formula is too long")
+
+    try:
+        tree = ast.parse(formula, mode="eval")
+    except SyntaxError as e:
+        raise ValueError(f"Invalid custom reward formula: {e.msg}") from e
+
+    _FormulaValidator().visit(tree)
+    _validate_static_formula_operations(tree)
+    return tree
+
+
+def _contains_reward_variable(node: ast.AST) -> bool:
+    return any(isinstance(child, ast.Name) and child.id in CUSTOM_REWARD_VARIABLES for child in ast.walk(node))
+
+
+def _constant_value(node: ast.AST) -> float:
+    return _eval_formula_node(node, {})
+
+
+def _validate_static_formula_operations(tree: ast.Expression) -> None:
+    for node in ast.walk(tree):
+        if isinstance(node, ast.BinOp):
+            if isinstance(node.op, (ast.Div, ast.Mod)) and not _contains_reward_variable(node.right):
+                if _constant_value(node.right) == 0:
+                    raise ValueError("Custom reward formula divides or modulo by zero")
+            if isinstance(node.op, ast.Pow) and not _contains_reward_variable(node.right):
+                if abs(_constant_value(node.right)) > 10:
+                    raise ValueError("Custom reward exponent is too large")
+        elif isinstance(node, ast.Call) and not _contains_reward_variable(node):
+            try:
+                value = _constant_value(node)
+            except Exception as e:
+                raise ValueError(f"Invalid constant reward expression: {e}") from e
+            if not math.isfinite(value):
+                raise ValueError("Custom reward formula produced a non-finite constant")
+
+
+def _numeric_variable_value(result: Dict[str, Any], name: str) -> float:
+    value = result.get(name, 0.0)
+    if isinstance(value, bool):
+        return 1.0 if value else 0.0
+    if value is None:
+        return 0.0
+    try:
+        numeric = float(value)
+    except (TypeError, ValueError):
+        return 0.0
+    if not math.isfinite(numeric):
+        return 0.0
+    return numeric
+
+
+def _eval_formula_node(node: ast.AST, variables: Dict[str, float]) -> float:
+    if isinstance(node, ast.Expression):
+        return _eval_formula_node(node.body, variables)
+    if isinstance(node, ast.Constant):
+        if isinstance(node.value, bool):
+            return 1.0 if node.value else 0.0
+        if not isinstance(node.value, (int, float)):
+            raise ValueError("Only numeric constants are allowed in reward formulas")
+        return float(node.value)
+    if isinstance(node, ast.Name):
+        if node.id in variables:
+            return variables[node.id]
+        raise ValueError(f"Formula function {node.id} cannot be used as a value")
+    if isinstance(node, ast.UnaryOp):
+        operand = _eval_formula_node(node.operand, variables)
+        if isinstance(node.op, ast.USub):
+            return -operand
+        if isinstance(node.op, ast.UAdd):
+            return operand
+        raise ValueError("Unsupported unary operator")
+    if isinstance(node, ast.BinOp):
+        left = _eval_formula_node(node.left, variables)
+        right = _eval_formula_node(node.right, variables)
+        if isinstance(node.op, ast.Add):
+            return left + right
+        if isinstance(node.op, ast.Sub):
+            return left - right
+        if isinstance(node.op, ast.Mult):
+            return left * right
+        if isinstance(node.op, ast.Div):
+            if right == 0:
+                raise ValueError("Custom reward formula divided by zero")
+            return left / right
+        if isinstance(node.op, ast.Pow):
+            if abs(right) > 10:
+                raise ValueError("Custom reward exponent is too large")
+            return left ** right
+        if isinstance(node.op, ast.Mod):
+            if right == 0:
+                raise ValueError("Custom reward formula modulo by zero")
+            return left % right
+        raise ValueError("Unsupported binary operator")
+    if isinstance(node, ast.Call):
+        if not isinstance(node.func, ast.Name) or node.func.id not in _ALLOWED_FUNCTIONS:
+            raise ValueError("Only allowlisted functions can be called")
+        args = [_eval_formula_node(arg, variables) for arg in node.args]
+        return float(_ALLOWED_FUNCTIONS[node.func.id](*args))
+    raise ValueError(f"Unsupported expression element: {type(node).__name__}")
+
+
+def compile_custom_reward_formula(formula: str) -> Callable[[Dict[str, Any]], float]:
+    """Compile a validated arithmetic reward formula into a callable."""
+    tree = validate_custom_reward_formula(formula)
+
+    def reward_fn(result: Dict[str, Any]) -> float:
+        variables = {
+            name: _numeric_variable_value(result, name)
+            for name in CUSTOM_REWARD_VARIABLES
+        }
+        value = _eval_formula_node(tree, variables)
+        if not math.isfinite(value):
+            raise ValueError("Custom reward formula produced a non-finite value")
+        return float(value)
+
+    return reward_fn
+
+
+def evaluate_custom_reward_formula(formula: str, result: Dict[str, Any]) -> float:
+    """Evaluate a validated custom reward formula for a result row."""
+    return compile_custom_reward_formula(formula)(result)
 
 
 class RewardRegistry:
@@ -184,26 +386,25 @@ def weighted_multi_objective_reward(result: Dict) -> float:
     min_ttc = result.get('min_ttc', None)
     distance = result.get('distance', None)
     ego_velocity = result.get('ego_velocity', None)
+    reward_config = result.get("reward_config") or {}
+    ttc_weight = float(reward_config.get("ttc_weight", 0.5))
+    distance_weight = float(reward_config.get("distance_weight", 0.3))
+    velocity_weight = float(reward_config.get("velocity_weight", 0.2))
     
-    # Base penalty
-    reward = 1000.0
+    components = []
     
-    # TTC component (weight: 0.5)
     if min_ttc is not None and min_ttc > 0:
-        ttc_component = min_ttc * 0.5
-        reward = min(reward, ttc_component)
+        components.append(min_ttc * ttc_weight)
     
-    # Distance component (weight: 0.3)
     if distance is not None and distance > 0:
-        dist_component = distance * 0.3
-        reward = min(reward, dist_component)
+        components.append(distance * distance_weight)
     
-    # Velocity component (weight: 0.2) - higher velocity makes scenarios more dangerous
     if ego_velocity is not None and ego_velocity > 0:
-        vel_component = (1.0 / (ego_velocity + 1.0)) * 0.2  # Inverse relationship
-        reward = min(reward, ttc_component + dist_component + vel_component)
+        components.append((1.0 / (ego_velocity + 1.0)) * velocity_weight)
     
-    return reward
+    if not components:
+        return 1000.0
+    return sum(components)
 
 
 @RewardRegistry.register('safety_margin')
@@ -286,4 +487,4 @@ if __name__ == "__main__":
         print(f"  {name}: {desc}")
     
     print(f"\nValidation Results:")
-    validate_all_functions() 
+    validate_all_functions()

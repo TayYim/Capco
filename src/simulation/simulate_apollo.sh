@@ -4,17 +4,38 @@ config_file="$script_dir/../../env_config.json"
 while IFS="=" read -r key value
 do
     export $key="$value"
-done < <(python3 -c "import json, sys, os; \
-    config=json.load(open(os.path.realpath('$config_file'))); \
-    env=config.get('env', {}); \
-    print('\n'.join([f'{k}={v}' for k, v in env.items()]));")
+done < <(CONFIG_FILE="$config_file" python3 <<'PY'
+import json
+import os
+
+config_file = os.path.realpath(os.environ["CONFIG_FILE"])
+config_root = os.path.dirname(config_file)
+with open(config_file, encoding="utf-8") as f:
+    config = json.load(f)
+
+path_keys = {"CARLA_ROOT", "SCENARIO_RUNNER_ROOT", "LEADERBOARD_ROOT", "PROJECT_ROOT"}
+for key, value in config.get("env", {}).items():
+    if os.environ.get(key):
+        continue
+
+    value = str(value)
+    if key in path_keys and not os.path.isabs(os.path.expanduser(value)):
+        value = os.path.realpath(os.path.join(config_root, value))
+    print(f"{key}={value}")
+PY
+)
 
 export PYTHONPATH=${PROJECT_ROOT}:${PYTHONPATH}
-export PYTHONPATH="${CARLA_ROOT}/PythonAPI/carla/":"${CARLA_ROOT}/PythonAPI/carla/dist/carla-0.9.14-py3.7-linux-x86_64.egg":${PYTHONPATH}
+CARLA_EGG=$(find "${CARLA_ROOT}/PythonAPI/carla/dist" -maxdepth 1 -name 'carla-*.egg' 2>/dev/null | sort | tail -n 1)
+if [ -z "$CARLA_EGG" ]; then
+    echo "Unable to find CARLA Python egg under ${CARLA_ROOT}/PythonAPI/carla/dist" >&2
+    exit 1
+fi
+export PYTHONPATH="${CARLA_ROOT}/PythonAPI/carla/":"${CARLA_EGG}":${PYTHONPATH}
 export PYTHONPATH="${SCENARIO_RUNNER_ROOT}":"${LEADERBOARD_ROOT}":${PYTHONPATH}
 
 # Process route id passed as argument
-if [ -z "\$1" ]
+if [ -z "$1" ]
 then
     export ROUTES_SUBSET=1
 else
@@ -22,7 +43,7 @@ else
 fi
 
 # Process route name passed as second argument
-if [ -z "\$2" ]
+if [ -z "$2" ]
 then
     export ROUTE_FILE="default"
 else
